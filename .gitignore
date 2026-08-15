@@ -6,3 +6,4 @@ DerivedData/
 build/
 *.wav
 Vendor/
+build.log

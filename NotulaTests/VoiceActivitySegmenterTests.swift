@@ -88,4 +88,68 @@ struct VoiceActivitySegmenterTests {
         #expect(tail != nil)
         #expect(tail?.duration ?? 0 >= 1.0)
     }
+
+    /// Regression: three utterances fed in realistic callback-sized chunks.
+    ///
+    /// The original implementation returned a single segment here and silently
+    /// dropped the other two. It kept one long shared buffer addressed by
+    /// absolute sample indices, and once compaction advanced past an utterance's
+    /// start the slice bounds went negative and the segment was discarded with
+    /// no error. Live capture of three spoken sentences produced one 4.8s
+    /// segment out of ~14s of speech; the earlier two-utterance test passed
+    /// throughout, because the bug needed enough history to trigger compaction.
+    @Test("Three utterances in realistic chunks all survive")
+    func threeUtterancesSurviveCompaction() {
+        var segmenter = VoiceActivitySegmenter(source: .them)
+        var segments: [SpeechSegment] = []
+
+        // Feed in ~100 ms pieces, the way an audio callback actually arrives,
+        // so buffer turnover happens mid-utterance as it does in production.
+        func feed(_ samples: [Float]) {
+            for start in stride(from: 0, to: samples.count, by: 1600) {
+                let slice = Array(samples[start..<min(start + 1600, samples.count)])
+                segments += segmenter.append(slice)
+            }
+        }
+
+        for _ in 0..<3 {
+            feed(Self.tone(seconds: 4.5))
+            feed(Self.silence(seconds: 1.2))
+        }
+
+        #expect(segments.count == 3)
+
+        // And the audio must actually be there — not just the right count.
+        let captured = segments.reduce(0.0) { $0 + $1.duration }
+        #expect(captured >= 13.0)
+        #expect(segments.allSatisfy { $0.samples.count > 4 * Int(kTargetSampleRate) })
+    }
+
+    @Test("Timestamps advance monotonically across utterances")
+    func timestampsAreMonotonic() {
+        var segmenter = VoiceActivitySegmenter(source: .them)
+        var segments: [SpeechSegment] = []
+        for _ in 0..<3 {
+            segments += segmenter.append(Self.tone(seconds: 2.0))
+            segments += segmenter.append(Self.silence(seconds: 1.2))
+        }
+
+        #expect(segments.count == 3)
+        for (earlier, later) in zip(segments, segments.dropFirst()) {
+            #expect(later.startTime >= earlier.startTime)
+            // Segments must not overlap: padding is capped, not unbounded.
+            #expect(later.startTime >= earlier.endTime - 0.5)
+        }
+    }
+
+    @Test("Trailing silence is not shipped to the transcriber")
+    func trailingSilenceIsTrimmed() {
+        var segmenter = VoiceActivitySegmenter(source: .me)
+        var segments = segmenter.append(Self.tone(seconds: 2.0))
+        segments += segmenter.append(Self.silence(seconds: 5.0))
+
+        let segment = try! #require(segments.first)
+        // 2s speech plus padding, nowhere near the 5s of silence that followed.
+        #expect(segment.duration < 2.8)
+    }
 }

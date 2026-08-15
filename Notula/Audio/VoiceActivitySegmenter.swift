@@ -11,6 +11,13 @@ import Foundation
 /// leaves the ANE free for transcription. Whisper is robust to a little leading
 /// and trailing silence, so occasional over-capture is harmless — whereas
 /// clipping a word is not, hence the padding below.
+///
+/// Audio is accumulated into the utterance being built rather than into one long
+/// shared buffer addressed by absolute sample indices. An earlier version did the
+/// latter and silently dropped whole utterances: once buffer compaction advanced
+/// past an utterance's start index, the slice bounds went negative and the
+/// segment was discarded without a trace. Owning only the current utterance
+/// makes that class of bug impossible.
 struct VoiceActivitySegmenter {
     struct Configuration {
         /// Analysis frame length. 30 ms is the usual VAD granularity.
@@ -22,7 +29,7 @@ struct VoiceActivitySegmenter {
         /// Utterances longer than this are cut regardless of silence, so a
         /// monologue still yields incremental text.
         var maxSegmentDuration: TimeInterval = 25
-        /// Shorter runs of "speech" are treated as noise (a cough, a keystroke).
+        /// Shorter runs of speech are treated as noise (a cough, a keystroke).
         var minSegmentDuration: TimeInterval = 0.35
         /// How far above the running noise floor a frame must sit to count as
         /// speech. Multiplicative so it adapts to both quiet and loud rooms.
@@ -31,164 +38,163 @@ struct VoiceActivitySegmenter {
         var absoluteSilenceRMS: Float = 0.0015
     }
 
-    var configuration = Configuration()
+    var configuration: Configuration
+
+    private let source: AudioSource
 
     private var frameSize: Int { Int(configuration.frameDuration * kTargetSampleRate) }
+    private var padSamples: Int { Int(configuration.padding * kTargetSampleRate) }
+    private var silenceFramesNeeded: Int {
+        max(1, Int(configuration.trailingSilence / configuration.frameDuration))
+    }
 
     /// Rolling estimate of background noise, adapted only on non-speech frames.
     private var noiseFloor: Float = 0.01
-    private var buffer: [Float] = []
-    /// Sample index, since meeting start, of `buffer[0]`.
-    private var bufferStartSample: Int = 0
-    private var totalSamplesSeen: Int = 0
+
+    /// Samples not yet forming a whole analysis frame.
+    private var leftover: [Float] = []
+    /// Recent audio kept while idle, prepended to the next utterance as padding.
+    private var preroll: [Float] = []
+    /// The utterance being accumulated, including its leading padding.
+    private var current: [Float] = []
+    /// Silence seen since the last speech frame. Either becomes an internal
+    /// pause (speech resumes) or trailing padding (the utterance ends).
+    private var pendingSilence: [Float] = []
 
     private var isInSpeech = false
-    private var speechStartSample: Int?
-    /// End of the most recent frame that actually contained speech. Distinct
-    /// from where the silence run finishes, which is `trailingSilence` later.
-    private var lastSpeechEndSample: Int?
     private var silentFrameRun = 0
 
-    private let source: AudioSource
+    /// Absolute count of samples consumed, for meeting-clock timestamps.
+    private var position = 0
+    /// Absolute index of the first sample of `current`.
+    private var currentStart = 0
+    /// Total speech-only samples in the current utterance, used for the
+    /// minimum-duration test so padding cannot promote a transient.
+    private var speechSamples = 0
 
     init(source: AudioSource, configuration: Configuration = Configuration()) {
         self.source = source
         self.configuration = configuration
     }
 
-    /// Feed newly captured samples; get back any segments that just completed.
+    /// Feed newly captured samples; get back any utterances that just completed.
     mutating func append(_ samples: [Float]) -> [SpeechSegment] {
-        buffer.append(contentsOf: samples)
-        totalSamplesSeen += samples.count
-
+        leftover.append(contentsOf: samples)
         var completed: [SpeechSegment] = []
-        let silenceFramesNeeded = Int(configuration.trailingSilence / configuration.frameDuration)
 
-        while availableFrames >= 1 {
-            let frameStart = consumedFrames * frameSize
-            let frame = buffer[frameStart..<(frameStart + frameSize)]
-            let rms = Self.rms(frame)
-            let isSpeech = rms > max(noiseFloor * configuration.speechThresholdMultiplier,
-                                     configuration.absoluteSilenceRMS)
-
-            if isSpeech {
-                silentFrameRun = 0
-                if !isInSpeech {
-                    isInSpeech = true
-                    speechStartSample = bufferStartSample + frameStart
-                }
-                lastSpeechEndSample = bufferStartSample + frameStart + frameSize
-            } else {
-                // Adapt the noise floor only while quiet, so a long utterance
-                // cannot drag the threshold up and cut itself off.
-                noiseFloor = noiseFloor * 0.95 + rms * 0.05
-                if isInSpeech {
-                    silentFrameRun += 1
-                    if silentFrameRun >= silenceFramesNeeded {
-                        // End the segment where speech stopped, not where the
-                        // silence run finished — otherwise every segment carries
-                        // `trailingSilence` of dead air into the transcriber.
-                        let endSample = lastSpeechEndSample ?? (bufferStartSample + frameStart + frameSize)
-                        if let segment = makeSegment(endingAt: endSample) {
-                            completed.append(segment)
-                        }
-                        resetSpeechState()
-                    }
-                }
-            }
-
-            consumedFrames += 1
-
-            // Force a cut on very long utterances so text keeps flowing.
-            if isInSpeech, let start = speechStartSample {
-                let current = bufferStartSample + consumedFrames * frameSize
-                if Double(current - start) / kTargetSampleRate >= configuration.maxSegmentDuration {
-                    if let segment = makeSegment(endingAt: current) {
-                        completed.append(segment)
-                    }
-                    // Stay in speech: the person is still talking, we only cut
-                    // the segment. Restart the clock from here.
-                    speechStartSample = current
-                    silentFrameRun = 0
-                    compactBuffer(keepingFrom: current)
-                }
+        while leftover.count >= frameSize {
+            let frame = Array(leftover.prefix(frameSize))
+            leftover.removeFirst(frameSize)
+            if let segment = process(frame) {
+                completed.append(segment)
             }
         }
-
-        compactBufferToRetentionWindow()
         return completed
     }
 
-    /// Flush any in-progress utterance. Call when recording stops.
+    /// Flush any utterance in progress. Call when recording stops.
     mutating func finish() -> SpeechSegment? {
         guard isInSpeech else { return nil }
-        let segment = makeSegment(endingAt: lastSpeechEndSample ?? (bufferStartSample + buffer.count))
-        resetSpeechState()
-        return segment
+        return endUtterance()
     }
 
-    // MARK: - Internals
+    // MARK: - Frame handling
 
-    private var consumedFrames: Int = 0
-    private var availableFrames: Int {
-        max(0, (buffer.count - consumedFrames * frameSize) / frameSize)
+    private mutating func process(_ frame: [Float]) -> SpeechSegment? {
+        let rms = Self.rms(frame)
+        let threshold = max(
+            noiseFloor * configuration.speechThresholdMultiplier,
+            configuration.absoluteSilenceRMS
+        )
+        let isSpeech = rms > threshold
+        defer { position += frameSize }
+
+        if isSpeech {
+            silentFrameRun = 0
+            if !isInSpeech {
+                // Open a new utterance, back-padded with recent idle audio.
+                isInSpeech = true
+                current = preroll
+                currentStart = position - preroll.count
+                speechSamples = 0
+                preroll.removeAll(keepingCapacity: true)
+            } else {
+                // A pause inside an utterance: keep it, it is part of the speech.
+                current.append(contentsOf: pendingSilence)
+            }
+            pendingSilence.removeAll(keepingCapacity: true)
+            current.append(contentsOf: frame)
+            speechSamples += frameSize
+
+            // Force a cut on very long utterances so text keeps flowing.
+            if Double(speechSamples) / kTargetSampleRate >= configuration.maxSegmentDuration {
+                let segment = endUtterance(continuing: true)
+                return segment
+            }
+            return nil
+        }
+
+        // Adapt the noise floor only while quiet, so a long utterance cannot
+        // drag the threshold up and cut itself off.
+        noiseFloor = noiseFloor * 0.95 + rms * 0.05
+
+        guard isInSpeech else {
+            preroll.append(contentsOf: frame)
+            if preroll.count > padSamples {
+                preroll.removeFirst(preroll.count - padSamples)
+            }
+            return nil
+        }
+
+        silentFrameRun += 1
+        pendingSilence.append(contentsOf: frame)
+        guard silentFrameRun >= silenceFramesNeeded else { return nil }
+        return endUtterance()
     }
 
-    private mutating func makeSegment(endingAt endSample: Int) -> SpeechSegment? {
-        guard let rawStart = speechStartSample else { return nil }
+    /// Close the current utterance and emit it, if it is long enough to be real.
+    ///
+    /// - Parameter continuing: true when cutting a still-ongoing monologue, in
+    ///   which case a fresh utterance is opened immediately rather than
+    ///   returning to idle.
+    private mutating func endUtterance(continuing: Bool = false) -> SpeechSegment? {
+        // Trailing padding, capped — the rest of the silence is dropped rather
+        // than shipped to the transcriber as dead air.
+        let trailing = Array(pendingSilence.prefix(padSamples))
+        let samples = current + trailing
 
-        // Measure the *detected speech*, not the padded span. Checking the
-        // padded duration would let 0.2 s of padding on each side promote a
-        // 0.1 s transient — a cough, a keystroke — past the minimum, and Whisper
-        // reliably hallucinates confident text for noise-only clips.
-        let speechDuration = Double(endSample - rawStart) / kTargetSampleRate
-        guard speechDuration >= configuration.minSegmentDuration else { return nil }
+        let startTime = Double(currentStart) / kTargetSampleRate
+        let endTime = startTime + Double(samples.count) / kTargetSampleRate
+        let longEnough = Double(speechSamples) / kTargetSampleRate >= configuration.minSegmentDuration
 
-        let padSamples = Int(configuration.padding * kTargetSampleRate)
-        let start = max(bufferStartSample, rawStart - padSamples)
-        let end = min(bufferStartSample + buffer.count, endSample + padSamples)
-        guard end > start else { return nil }
+        // Keep the tail as the next utterance's leading padding.
+        let carry = Array((current + pendingSilence).suffix(padSamples))
 
-        let lower = start - bufferStartSample
-        let upper = end - bufferStartSample
-        guard lower >= 0, upper <= buffer.count, lower < upper else { return nil }
+        if continuing {
+            current = carry
+            currentStart = position + frameSize - carry.count
+            speechSamples = 0
+            pendingSilence.removeAll(keepingCapacity: true)
+            silentFrameRun = 0
+        } else {
+            isInSpeech = false
+            current.removeAll(keepingCapacity: true)
+            pendingSilence.removeAll(keepingCapacity: true)
+            silentFrameRun = 0
+            speechSamples = 0
+            preroll = carry
+        }
 
+        guard longEnough, !samples.isEmpty else { return nil }
         return SpeechSegment(
             source: source,
-            samples: Array(buffer[lower..<upper]),
-            startTime: Double(start) / kTargetSampleRate,
-            endTime: Double(end) / kTargetSampleRate
+            samples: samples,
+            startTime: startTime,
+            endTime: endTime
         )
     }
 
-    private mutating func resetSpeechState() {
-        isInSpeech = false
-        speechStartSample = nil
-        lastSpeechEndSample = nil
-        silentFrameRun = 0
-    }
-
-    private mutating func compactBuffer(keepingFrom sample: Int) {
-        let dropTo = max(0, sample - bufferStartSample - Int(configuration.padding * kTargetSampleRate))
-        guard dropTo > 0, dropTo <= buffer.count else { return }
-        buffer.removeFirst(dropTo)
-        bufferStartSample += dropTo
-        consumedFrames = max(0, consumedFrames - dropTo / frameSize)
-    }
-
-    /// Keep the buffer bounded. While idle we only need enough history to
-    /// back-pad the start of the next utterance.
-    private mutating func compactBufferToRetentionWindow() {
-        guard !isInSpeech else { return }
-        let retain = Int((configuration.padding + configuration.trailingSilence + 0.5) * kTargetSampleRate)
-        guard buffer.count > retain else { return }
-        let drop = buffer.count - retain
-        buffer.removeFirst(drop)
-        bufferStartSample += drop
-        consumedFrames = max(0, consumedFrames - drop / frameSize)
-    }
-
-    private static func rms(_ samples: ArraySlice<Float>) -> Float {
+    private static func rms(_ samples: [Float]) -> Float {
         guard !samples.isEmpty else { return 0 }
         let sumSquares = samples.reduce(Float(0)) { $0 + $1 * $1 }
         return (sumSquares / Float(samples.count)).squareRoot()
