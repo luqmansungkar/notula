@@ -1,0 +1,60 @@
+name: Notula
+options:
+  bundleIdPrefix: dev.luqman
+  deploymentTarget:
+    macOS: "14.4"
+  createIntermediateGroups: true
+  groupSortPosition: top
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    ENABLE_HARDENED_RUNTIME: YES
+    # Left blank so Xcode's automatic signing picks the Apple Development cert.
+    CODE_SIGN_STYLE: Automatic
+    DEVELOPMENT_TEAM: ""
+
+packages:
+  ArgmaxSDK:
+    url: https://github.com/argmaxinc/argmax-oss-swift
+    from: "1.0.0"
+  # Vendored rather than fetched: GRDB's full history is ~225MB and the clone
+  # failed repeatedly here. Vendor/GRDB.swift is a shallow checkout of v7.7.1.
+  # To update: re-run scripts/update-grdb.sh with a new tag.
+  GRDB:
+    path: Vendor/GRDB.swift
+
+targets:
+  Notula:
+    type: application
+    platform: macOS
+    sources:
+      - path: Notula
+    dependencies:
+      - package: ArgmaxSDK
+        product: WhisperKit
+      - package: ArgmaxSDK
+        product: SpeakerKit
+      - package: GRDB
+        product: GRDB
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.luqman.Notula
+        INFOPLIST_FILE: Notula/App/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Notula/App/Notula.entitlements
+        ENABLE_APP_SANDBOX: NO
+        SWIFT_STRICT_CONCURRENCY: complete
+        COMBINE_HIDPI_IMAGES: YES
+
+  NotulaTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: NotulaTests
+    dependencies:
+      - target: Notula
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.luqman.NotulaTests
