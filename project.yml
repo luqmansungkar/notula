@@ -36,6 +36,10 @@ targets:
     platform: macOS
     sources:
       - path: Notula
+        excludes:
+          # The iconset is the source for AppIcon.icns; only the compiled .icns
+          # belongs in the bundle.
+          - "Resources/AppIcon.iconset"
     dependencies:
       - package: ArgmaxSDK
         product: WhisperKit

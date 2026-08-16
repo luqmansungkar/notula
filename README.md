@@ -99,6 +99,21 @@ supported locales include `ms_MY` but not `id_ID`.
   if that happens.
 - **Indonesian-native templates**: Notulen Rapat, Standup Harian, Catatan Klien.
 
+## Releasing
+
+```bash
+./scripts/make-dmg.sh          # Release build -> build/Notula-<version>.dmg
+swift tools/make-icon.swift Notula/Resources   # regenerate the icon
+iconutil -c icns Notula/Resources/AppIcon.iconset -o Notula/Resources/AppIcon.icns
+```
+
+The icon is generated from `tools/make-icon.swift` rather than stored as a
+binary asset, so it stays diffable and can be adjusted without a design tool.
+
+**The DMG will not open on other Macs without a workaround.** Distribution
+outside the App Store needs a Developer ID certificate and notarization, both of
+which require the paid Apple Developer Program. See `DISTRIBUTION.md`.
+
 ## Development
 
 ```bash
