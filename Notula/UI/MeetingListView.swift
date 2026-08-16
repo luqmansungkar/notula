@@ -158,18 +158,67 @@ struct FinishedMeetingView: View {
         var id: String { rawValue }
     }
 
+    /// An editable document title: reads as a heading, behaves as a field.
+    ///
+    /// It was previously a TextField in the toolbar, where macOS gave it a
+    /// rounded border that made it look like a search box rather than the
+    /// meeting's name.
+    private var titleField: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            TextField("Untitled meeting", text: $titleDraft)
+                .textFieldStyle(.plain)
+                .font(.title2.weight(.semibold))
+                .focused($titleFocused)
+                .onSubmit { commitTitle(); titleFocused = false }
+                .onChange(of: titleFocused) { _, focused in
+                    if !focused { commitTitle() }
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 4)
+                .background(
+                    RoundedRectangle(cornerRadius: 6)
+                        .fill(titleFocused ? AnyShapeStyle(.quaternary) : AnyShapeStyle(.clear))
+                )
+
+            HStack(spacing: 6) {
+                Text(meeting.startedAt, format: .dateTime.weekday(.wide).day().month().hour().minute())
+                if meeting.endedAt != nil {
+                    Text("·")
+                    Text("\(Int(meeting.duration / 60)) min")
+                }
+                if let engine = meeting.transcriptionEngineID {
+                    Text("·")
+                    Text(engine)
+                }
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 6)
+        }
+        .padding(.horizontal, 14)
+        .padding(.top, 14)
+        .padding(.bottom, 10)
+    }
+
     private func commitTitle() {
         recorder.rename(meeting, to: titleDraft)
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            Picker("", selection: $tab) {
-                ForEach(Tab.allCases) { Text($0.rawValue).tag($0) }
+        VStack(alignment: .leading, spacing: 0) {
+            titleField
+
+            HStack {
+                Picker("", selection: $tab) {
+                    ForEach(Tab.allCases) { Text($0.rawValue).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(maxWidth: 300)
+                Spacer()
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .padding(8)
+            .padding(.horizontal, 20)
+            .padding(.bottom, 10)
 
             Divider()
 
@@ -180,10 +229,8 @@ struct FinishedMeetingView: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if let enhanced = meeting.enhancedNotes {
                     ScrollView {
-                        Text(LocalizedStringKey(enhanced))
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding()
+                        MarkdownView(markdown: enhanced)
+                            .padding(20)
                     }
                 } else {
                     ContentUnavailableView(
@@ -205,18 +252,6 @@ struct FinishedMeetingView: View {
         }
         .navigationTitle(meeting.title)
         .toolbar {
-            ToolbarItem(placement: .principal) {
-                // The generated title is a suggestion; the user's is the record.
-                TextField("Meeting title", text: $titleDraft)
-                    .textFieldStyle(.plain)
-                    .font(.headline)
-                    .frame(minWidth: 220)
-                    .focused($titleFocused)
-                    .onSubmit { commitTitle() }
-                    .onChange(of: titleFocused) { _, focused in
-                        if !focused { commitTitle() }
-                    }
-            }
             ToolbarItemGroup(placement: .primaryAction) {
                 Button("Reveal Markdown", systemImage: "doc.text.magnifyingglass") {
                     recorder.exportMarkdown(meeting)

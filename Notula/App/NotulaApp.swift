@@ -39,7 +39,10 @@ struct NotulaApp: App {
         } label: {
             Image(systemName: recorder.isRecording ? "record.circle.fill" : "waveform")
         }
-        .menuBarExtraStyle(.window)
+        // .window renders each control as a full-width bordered button, which
+        // looks nothing like a system menu. .menu gives native rows with proper
+        // hover highlighting and right-aligned shortcuts.
+        .menuBarExtraStyle(.menu)
 
         Window("Notula", id: "main") {
             MeetingListView(recorder: recorder)

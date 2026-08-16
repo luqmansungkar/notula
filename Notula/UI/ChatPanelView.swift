@@ -71,15 +71,13 @@ struct ChatPanelView: View {
                     .background(.tint.opacity(0.15), in: .rect(cornerRadius: 10))
             }
         case .answer:
-            Text(LocalizedStringKey(message.text))
-                .textSelection(.enabled)
+            MarkdownView(markdown: message.text)
         case .catchUp:
             VStack(alignment: .leading, spacing: 6) {
                 Label("While you were away", systemImage: "clock.arrow.circlepath")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
-                Text(LocalizedStringKey(message.text))
-                    .textSelection(.enabled)
+                MarkdownView(markdown: message.text)
             }
             .padding(10)
             .frame(maxWidth: .infinity, alignment: .leading)
