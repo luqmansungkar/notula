@@ -1,0 +1,12 @@
+// Copy to Local.xcconfig and set your own team.
+//
+// Find it with:
+//   security find-certificate -c "Apple Development" -p | \
+//     openssl x509 -noout -subject | tr ',' '\n' | grep OU=
+//
+// Or in Xcode: select the Notula target, Signing & Capabilities, pick your Team
+// and read it back from there.
+//
+// Local.xcconfig is gitignored because this value is specific to whoever is
+// building, and a hardcoded one makes the project unbuildable for everyone else.
+DEVELOPMENT_TEAM = XXXXXXXXXX

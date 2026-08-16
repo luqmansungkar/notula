@@ -1,13 +1,38 @@
 # Notula
 
-A native macOS meeting notepad in the spirit of Granola, built around three
-things Granola does not do well enough for Indonesian users:
+A native macOS meeting notepad for **Bahasa Indonesia**, in the spirit of
+Granola. Type sparse notes during a call; Notula records both sides, transcribes
+them, answers questions mid-meeting, and turns your notes into finished minutes.
 
-1. **Bahasa Indonesia is the primary target**, not an afterthought.
-2. **You choose the model** — local, OpenRouter, or any OpenAI-compatible endpoint.
-3. **Everything stays on this Mac.** No account, no sync, no server.
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+![Platform](https://img.shields.io/badge/platform-macOS%2014.4%2B-lightgrey)
+![Swift](https://img.shields.io/badge/Swift-6-orange)
 
-SwiftUI and Swift 6. No Electron, no Node, no Python, no local web server.
+**[Download the latest release](../../releases/latest)** · 15 MB · Apple silicon
+
+Built because three things about the alternatives did not work:
+
+1. **Indonesian support is the point**, not an afterthought. Apple's own
+   `SpeechAnalyzer` does not support `id_ID` at all as of macOS 26.
+2. **You choose the model** — local Whisper, ElevenLabs, Deepgram, OpenRouter,
+   Ollama, or any OpenAI-compatible endpoint.
+3. **Everything stays on your Mac.** No account, no sync, no server. SQLite on
+   disk, plus a Markdown mirror any editor can read.
+
+SwiftUI and Swift 6. No Electron, no Node, no Python, no bundled web server —
+the whole app is a 15 MB binary.
+
+## What it does
+
+- **Records both sides of a call** — a Core Audio process tap for system audio, the
+  microphone for you. The two streams stay separate end to end, so "me" versus
+  "them" is exact without any diarization.
+- **Transcribes as you go**, so you can ask **"what did I miss?"** mid-meeting and
+  get an answer covering only what you missed, not a summary of the whole call.
+- **Writes up the meeting** from your sparse notes plus the transcript, in Bahasa
+  Indonesia, keeping English technical terms as spoken.
+- **Mirrors everything to Markdown** with YAML front-matter, so Obsidian, Bear and
+  `grep` all work on your meetings.
 
 ## How it works
 

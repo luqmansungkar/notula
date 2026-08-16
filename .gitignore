@@ -11,3 +11,4 @@ build.log
 # Real meeting recordings used for accuracy testing — never commit these.
 testdata/
 build/*.dmg
+Local.xcconfig
