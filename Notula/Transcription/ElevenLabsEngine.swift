@@ -1,12 +1,20 @@
 import Foundation
 import OSLog
 
-/// Streaming transcription via ElevenLabs Scribe v2 Realtime.
+/// Transcription via ElevenLabs Scribe v2.
 ///
-/// The most accurate option for this app's primary requirement: ElevenLabs rates
-/// Indonesian "Excellent" (≤5% WER, 3.1% on FLEURS) against roughly 10–13% for
-/// local Whisper large-v3 zero-shot. Opt-in rather than default, because the
-/// audio leaves the machine — which is the trade the user makes knowingly.
+/// The most accurate option for this app's primary requirement, by a wide margin
+/// measured on real Indonesian meeting audio. Against Whisper large-v3 on the
+/// same three minutes it kept the brand name consistent, recovered "maskot"
+/// where Whisper produced "si mas kok", read "di Filipina beda" where Whisper
+/// produced "di berita beda", hallucinated nothing, and returned in 12 seconds
+/// against 100.
+///
+/// It posts each voice-active segment to the batch endpoint rather than holding
+/// a realtime WebSocket. That is a deliberate simplification: at roughly 15x
+/// realtime, a 10-second utterance comes back in under a second, which is
+/// comfortably inside what mid-meeting Q&A needs, and it avoids depending on a
+/// streaming protocol for a latency budget that does not require one.
 actor ElevenLabsEngine: TranscriptionEngine {
     nonisolated let id = "elevenlabs"
     nonisolated let displayName = "ElevenLabs Scribe v2"
@@ -29,116 +37,102 @@ actor ElevenLabsEngine: TranscriptionEngine {
     ) -> AsyncThrowingStream<TranscriptChunk, Error> {
         AsyncThrowingStream { continuation in
             let task = Task {
-                await withTaskGroup(of: Void.self) { group in
-                    let router = SourceRouter()
-                    group.addTask { await router.pump(segments) }
-                    for source in AudioSource.allCases {
-                        group.addTask {
-                            await self.runSocket(
-                                source: source,
-                                stream: await router.stream(for: source),
-                                config: config,
-                                continuation: continuation
-                            )
+                do {
+                    for await segment in segments {
+                        if Task.isCancelled { break }
+                        if let chunk = try await self.transcribeOne(segment, config: config) {
+                            continuation.yield(chunk)
                         }
                     }
-                    await group.waitForAll()
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
                 }
-                continuation.finish()
             }
             continuation.onTermination = { _ in task.cancel() }
         }
     }
 
-    private func runSocket(
-        source: AudioSource,
-        stream: AsyncStream<SpeechSegment>,
-        config: TranscriptionConfig,
-        continuation: AsyncThrowingStream<TranscriptChunk, Error>.Continuation
-    ) async {
-        var components = URLComponents(string: "wss://api.elevenlabs.io/v1/speech-to-text/realtime")!
-        var query = [
-            URLQueryItem(name: "model_id", value: config.model ?? "scribe_v2_realtime"),
-            URLQueryItem(name: "sample_rate", value: String(Int(kTargetSampleRate))),
-            URLQueryItem(name: "encoding", value: "pcm_s16le"),
-        ]
-        if let code = config.language.languageCode {
-            // Scribe uses ISO 639-3; Indonesian is "ind".
-            query.append(URLQueryItem(name: "language_code", value: Self.iso639_3(code)))
-        }
-        components.queryItems = query
-
-        var request = URLRequest(url: components.url!)
+    private func transcribeOne(
+        _ segment: SpeechSegment,
+        config: TranscriptionConfig
+    ) async throws -> TranscriptChunk? {
+        let boundary = "notula-\(UUID().uuidString)"
+        var request = URLRequest(url: URL(string: "https://api.elevenlabs.io/v1/speech-to-text")!)
+        request.httpMethod = "POST"
         request.setValue(apiKey, forHTTPHeaderField: "xi-api-key")
-        let socket = session.webSocketTask(with: request)
-        socket.resume()
-        defer { socket.cancel(with: .goingAway, reason: nil) }
+        request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        request.timeoutInterval = 60
 
-        let offsets = TimelineMap()
-
-        let sender = Task {
-            for await segment in stream {
-                await offsets.record(segment)
-                let pcm = DeepgramEngine.toPCM16(segment.samples)
-                let payload: [String: Any] = ["audio": pcm.base64EncodedString()]
-                if let data = try? JSONSerialization.data(withJSONObject: payload),
-                   let text = String(data: data, encoding: .utf8) {
-                    try? await socket.send(.string(text))
-                }
-            }
-            try? await socket.send(.string(#"{"type":"commit"}"#))
+        var body = Data()
+        func field(_ name: String, _ value: String) {
+            body.append("--\(boundary)\r\n".data(using: .utf8)!)
+            body.append("Content-Disposition: form-data; name=\"\(name)\"\r\n\r\n".data(using: .utf8)!)
+            body.append("\(value)\r\n".data(using: .utf8)!)
         }
-        defer { sender.cancel() }
 
-        while !Task.isCancelled {
-            do {
-                let message = try await socket.receive()
-                guard case let .string(text) = message,
-                      let data = text.data(using: .utf8) else { continue }
-                if let chunk = await Self.decode(data, source: source, offsets: offsets) {
-                    continuation.yield(chunk)
-                }
-            } catch {
-                break
-            }
+        field("model_id", config.model ?? "scribe_v2")
+        if let code = config.language.languageCode {
+            // Scribe expects ISO 639-3 where the rest of the app uses 639-1.
+            field("language_code", Self.iso639_3(code))
         }
-    }
+        // Only the far-end stream can contain more than one person; the
+        // microphone is always the local user.
+        if segment.source == .them {
+            field("diarize", "true")
+        }
 
-    private static func decode(
-        _ data: Data,
-        source: AudioSource,
-        offsets: TimelineMap
-    ) async -> TranscriptChunk? {
-        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return nil
-        }
-        let type = root["type"] as? String
-        guard type == "transcript" || type == "partial_transcript" || root["text"] != nil else {
-            return nil
-        }
-        guard let text = root["text"] as? String,
-              !text.trimmingCharacters(in: .whitespaces).isEmpty else { return nil }
+        body.append("--\(boundary)\r\n".data(using: .utf8)!)
+        body.append("Content-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\n".data(using: .utf8)!)
+        body.append("Content-Type: audio/wav\r\n\r\n".data(using: .utf8)!)
+        body.append(OpenAICompatibleSTTEngine.wavData(segment.samples))
+        body.append("\r\n--\(boundary)--\r\n".data(using: .utf8)!)
+        request.httpBody = body
 
-        let isFinal = type != "partial_transcript"
-        let start = (root["start"] as? Double) ?? (root["audio_start"] as? Double) ?? 0
-        let end = (root["end"] as? Double) ?? (root["audio_end"] as? Double) ?? start
-        let base = await offsets.meetingTime(forSocketTime: start)
-        // Scribe can label speakers itself; prefer that over our diarization.
-        let speaker = (root["speaker_id"] as? String).map { "Speaker \($0)" }
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else { throw LLMError.malformedResponse }
+        guard (200..<300).contains(http.statusCode) else {
+            let detail = String(data: data, encoding: .utf8) ?? ""
+            log.error("Scribe returned \(http.statusCode, privacy: .public): \(detail, privacy: .public)")
+            throw LLMError.http(http.statusCode, detail)
+        }
+
+        guard
+            let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+            let text = (root["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+            !text.isEmpty
+        else { return nil }
 
         return TranscriptChunk(
-            segmentID: UUID(),
-            source: source,
+            segmentID: segment.id,
+            source: segment.source,
             text: text,
-            speaker: source == .them ? speaker : nil,
-            startTime: base,
-            endTime: base + max(0, end - start),
-            isFinal: isFinal,
-            confidence: root["confidence"] as? Double
+            speaker: Self.dominantSpeaker(root, source: segment.source),
+            startTime: segment.startTime,
+            endTime: segment.endTime,
+            isFinal: true,
+            confidence: root["language_probability"] as? Double
         )
     }
 
-    /// Scribe expects ISO 639-3 where the rest of the app uses 639-1.
+    /// The speaker who said most of this segment.
+    ///
+    /// Scribe labels individual words; a whole utterance almost always belongs
+    /// to one person, so the majority label is the useful summary.
+    private static func dominantSpeaker(_ root: [String: Any], source: AudioSource) -> String? {
+        guard source == .them, let words = root["words"] as? [[String: Any]] else { return nil }
+        var tally: [String: Int] = [:]
+        for word in words {
+            guard word["type"] as? String == "word",
+                  let speaker = word["speaker_id"] as? String else { continue }
+            tally[speaker, default: 0] += 1
+        }
+        guard let best = tally.max(by: { $0.value < $1.value })?.key else { return nil }
+        // "speaker_0" reads badly in a transcript.
+        let number = best.replacingOccurrences(of: "speaker_", with: "")
+        return "Speaker \((Int(number) ?? 0) + 1)"
+    }
+
     static func iso639_3(_ code: String) -> String {
         switch code {
         case "id": "ind"
