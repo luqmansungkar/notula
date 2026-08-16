@@ -190,37 +190,82 @@ struct EndpointEditor: View {
 struct GlossarySettings: View {
     @State private var terms: [GlossaryTerm] = []
     @State private var newTerm = ""
+    @State private var newVariants = ""
+    @State private var selection: GlossaryTerm.ID?
+
+    private let store = MeetingStore.shared
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("""
-                Names, products and jargon that transcription tends to get wrong. \
-                These bias the transcriber and are also corrected afterwards, so \
-                they survive even when biasing is ignored.
+                Names, products and jargon that transcription gets wrong. These \
+                are sent to the transcriber as bias terms and applied again as a \
+                correction afterwards, so they survive even when biasing is \
+                ignored. This is the single most effective setting for accuracy \
+                on Indonesian meetings — the surrounding sentence is usually \
+                fine; it is the proper nouns that break.
                 """)
             .font(.callout)
             .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
 
             HStack {
-                TextField("Add a term…", text: $newTerm)
+                TextField("Term, e.g. GoGoGo", text: $newTerm)
                     .onSubmit(add)
-                Button("Add", action: add).disabled(newTerm.isEmpty)
+                TextField("Also heard as (comma separated)", text: $newVariants)
+                    .onSubmit(add)
+                Button("Add", action: add)
+                    .disabled(newTerm.trimmingCharacters(in: .whitespaces).isEmpty)
             }
 
-            Table(terms) {
-                TableColumn("Term", value: \.term)
+            Table(terms, selection: $selection) {
+                TableColumn("Term") { Text($0.term) }
                 TableColumn("Also heard as") { term in
                     Text(term.variants.joined(separator: ", "))
+                        .foregroundStyle(.secondary)
                 }
+            }
+            .frame(minHeight: 180)
+
+            HStack {
+                Button("Remove", role: .destructive, action: removeSelected)
+                    .disabled(selection == nil)
+                Spacer()
+                Text("\(terms.count) terms")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         }
         .padding()
+        .task { reload() }
+    }
+
+    private func reload() {
+        terms = ((try? store.glossary()) ?? Glossary()).terms.sorted { $0.term < $1.term }
     }
 
     private func add() {
         let trimmed = newTerm.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty else { return }
-        terms.append(GlossaryTerm(term: trimmed))
+        let variants = newVariants
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+
+        // Persisted immediately. An earlier version kept these in view state
+        // only, so every term the user typed was discarded when the window
+        // closed — silently turning the most effective accuracy setting in the
+        // app into a no-op.
+        try? store.save(GlossaryTerm(term: trimmed, variants: variants))
         newTerm = ""
+        newVariants = ""
+        reload()
+    }
+
+    private func removeSelected() {
+        guard let id = selection, let term = terms.first(where: { $0.id == id }) else { return }
+        try? store.delete(term)
+        selection = nil
+        reload()
     }
 }

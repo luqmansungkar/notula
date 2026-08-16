@@ -29,7 +29,8 @@ final class MeetingSession {
     private(set) var chat: MeetingChat
 
     private let capture = AudioCaptureService()
-    private let engine: any TranscriptionEngine
+    let engine: any TranscriptionEngine
+    private var audioDirectory: URL?
     private let glossary: Glossary
     private var pipelineTask: Task<Void, Never>?
     private var compactionTask: Task<Void, Never>?
@@ -60,6 +61,7 @@ final class MeetingSession {
     }
 
     var supportsLiveQA: Bool { engine.supportsLiveTranscript }
+    var supportsFinalPass: Bool { engine.supportsFinalPass }
     var isUsingCloudEngine: Bool { engine.requiresNetwork }
 
     // MARK: - Lifecycle
@@ -69,6 +71,7 @@ final class MeetingSession {
         errorMessage = nil
 
         do {
+            self.audioDirectory = audioDirectory
             let segments = try await capture.start(
                 options: .init(audioDirectory: audioDirectory)
             )
@@ -181,6 +184,51 @@ final class MeetingSession {
             // Keep the verbatim chunks rather than dropping them uncompacted.
             await contextBuffer.abortCompaction()
             log.warning("Compaction failed, retaining verbatim transcript: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+}
+
+extension MeetingSession {
+    /// Replace the live transcript with a single-pass transcription of the
+    /// complete recording.
+    ///
+    /// The live transcript is built utterance by utterance, each transcribed
+    /// with no surrounding context, which costs consistency on names and
+    /// sentence boundaries. Once the audio is complete it can be transcribed as
+    /// one piece, which measurably improves it. The live version has already
+    /// served its purpose by then — it is what made the meeting feel responsive
+    /// and answered questions mid-call.
+    ///
+    /// Failure is non-fatal by design: the live transcript is already saved, so
+    /// the worst case is keeping the transcript we had.
+    func runFinalPass(glossary: Glossary) async -> Bool {
+        guard engine.supportsFinalPass, let directory = audioDirectory else { return false }
+
+        let files: [(source: AudioSource, url: URL)] = [
+            (.them, directory.appending(path: "system.wav")),
+            (.me, directory.appending(path: "mic.wav")),
+        ].filter { FileManager.default.fileExists(atPath: $0.url.path) }
+        guard !files.isEmpty else { return false }
+
+        let config = TranscriptionConfig(
+            language: meeting.language.spoken,
+            glossaryTerms: glossary.terms.map(\.term),
+            model: meeting.transcriptionModel
+        )
+
+        do {
+            let refined = try await engine.finalPass(audioFiles: files, config: config)
+            guard !refined.isEmpty else { return false }
+            transcript = refined.map { chunk in
+                var corrected = chunk
+                corrected.text = glossary.correct(chunk.text)
+                return corrected
+            }
+            DiagnosticLog.write("final pass replaced transcript: \(refined.count) chunks", category: "session")
+            return true
+        } catch {
+            DiagnosticLog.write("final pass failed, keeping live transcript: \(error)", category: "error")
+            return false
         }
     }
 }

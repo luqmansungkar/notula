@@ -108,3 +108,26 @@ protocol TranscriptionEngine: Sendable {
         config: TranscriptionConfig
     ) -> AsyncThrowingStream<TranscriptChunk, Error>
 }
+
+extension TranscriptionEngine {
+    /// Whether this engine can re-transcribe the finished recording in one pass.
+    ///
+    /// Segment-by-segment transcription is what makes a live transcript possible,
+    /// but it costs accuracy: each utterance is transcribed blind, with no
+    /// surrounding conversation to disambiguate a word, keep a product name
+    /// spelled consistently, or place a sentence boundary. Given the whole file
+    /// at once, the same engine does measurably better.
+    ///
+    /// So engines that can do both are used both ways — live for responsiveness,
+    /// then once more over the complete audio to produce the transcript that is
+    /// actually kept and summarised.
+    var supportsFinalPass: Bool { false }
+
+    /// Re-transcribe complete recordings. Returns an empty array if unsupported.
+    func finalPass(
+        audioFiles: [(source: AudioSource, url: URL)],
+        config: TranscriptionConfig
+    ) async throws -> [TranscriptChunk] {
+        []
+    }
+}

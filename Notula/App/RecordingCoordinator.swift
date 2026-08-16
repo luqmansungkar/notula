@@ -15,6 +15,8 @@ final class RecordingCoordinator {
     private(set) var startupError: String?
     /// Set while the write-up streams in after a meeting ends.
     private(set) var isEnhancing = false
+    /// Set while the finished recording is re-transcribed in one pass.
+    private(set) var isRefiningTranscript = false
 
     var isRecording: Bool { session?.isRunning ?? false }
 
@@ -148,8 +150,26 @@ final class RecordingCoordinator {
         var meeting = session.meeting
         meeting.notes = session.notes
         try? store.save(meeting)
+
+        // Persist the live transcript first, so a failed or slow final pass can
+        // never leave the meeting with no transcript at all.
         try? store.append(session.transcript.map { TranscriptRecord(meetingID: meeting.id, chunk: $0) })
         try? store.saveChat(session.chat.messages, meetingID: meeting.id)
+
+        // Then re-transcribe the complete recording, where the engine supports
+        // it, and replace the live transcript with the better result.
+        if session.supportsFinalPass {
+            isRefiningTranscript = true
+            let glossary = (try? store.glossary()) ?? Glossary()
+            if await session.runFinalPass(glossary: glossary) {
+                try? store.replaceTranscript(
+                    meetingID: meeting.id,
+                    with: session.transcript.map { TranscriptRecord(meetingID: meeting.id, chunk: $0) }
+                )
+                DiagnosticLog.write("stop: transcript refined by final pass")
+            }
+            isRefiningTranscript = false
+        }
 
         DiagnosticLog.write("stop: persisted, starting enhancement")
         await enhance(meeting: meeting, session: session)

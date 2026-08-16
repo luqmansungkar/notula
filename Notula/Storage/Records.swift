@@ -89,6 +89,20 @@ extension MeetingStore {
         }
     }
 
+    /// Swap in a re-transcribed version of a meeting.
+    ///
+    /// Done in one transaction so a meeting is never left with no transcript:
+    /// either the refined version lands whole, or the previous one stays.
+    func replaceTranscript(meetingID: UUID, with records: [TranscriptRecord]) throws {
+        guard !records.isEmpty else { return }
+        try queue.write { db in
+            try TranscriptRecord
+                .filter(Column("meetingID") == meetingID)
+                .deleteAll(db)
+            for record in records { try record.insert(db) }
+        }
+    }
+
     func saveChat(_ messages: [ChatMessage], meetingID: UUID) throws {
         try queue.write { db in
             for message in messages {
