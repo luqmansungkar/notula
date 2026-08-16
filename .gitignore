@@ -7,3 +7,6 @@ build/
 *.wav
 Vendor/
 build.log
+
+# Real meeting recordings used for accuracy testing — never commit these.
+testdata/

@@ -85,13 +85,25 @@ enum TranscribeDiagnostic {
         print("── \(label) ──")
         let started = Date()
 
+        // Segment exactly as live capture does. Feeding the whole file as one
+        // blob measures something the app never actually does: it leaves silence
+        // in (which is what Whisper hallucinates over) and denies the engine the
+        // utterance boundaries it gets in production.
         let (stream, continuation) = AsyncStream<SpeechSegment>.makeStream()
-        continuation.yield(SpeechSegment(
-            source: .them,
-            samples: samples,
-            startTime: 0,
-            endTime: Double(samples.count) / kTargetSampleRate
-        ))
+        var segmenter = VoiceActivitySegmenter(source: .them)
+        var segments: [SpeechSegment] = []
+        for start in stride(from: 0, to: samples.count, by: 1600) {
+            let slice = Array(samples[start..<min(start + 1600, samples.count)])
+            segments += segmenter.append(slice)
+        }
+        if let tail = segmenter.finish() { segments.append(tail) }
+
+        let speechSeconds = segments.reduce(0.0) { $0 + $1.duration }
+        let total = Double(samples.count) / kTargetSampleRate
+        print(String(format: "%d segments, %.0fs speech of %.0fs (%.0f%% silence removed)",
+                     segments.count, speechSeconds, total, 100 * (1 - speechSeconds / total)))
+
+        for segment in segments { continuation.yield(segment) }
         continuation.finish()
 
         var text = ""

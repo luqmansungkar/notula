@@ -31,11 +31,23 @@ struct VoiceActivitySegmenter {
         var maxSegmentDuration: TimeInterval = 25
         /// Shorter runs of speech are treated as noise (a cough, a keystroke).
         var minSegmentDuration: TimeInterval = 0.35
-        /// How far above the running noise floor a frame must sit to count as
-        /// speech. Multiplicative so it adapts to both quiet and loud rooms.
-        var speechThresholdMultiplier: Float = 3.0
+        /// How far above the noise floor a frame must sit to *start* speech.
+        var speechThresholdMultiplier: Float = 2.0
+        /// Once speaking, the bar drops to this fraction of the start threshold.
+        /// Without hysteresis, normal dips in volume mid-sentence end the
+        /// utterance and chop words in half.
+        var releaseRatio: Float = 0.55
         /// Absolute floor, so pure digital silence never registers as speech.
         var absoluteSilenceRMS: Float = 0.0015
+        /// How much recent audio the noise-floor estimate considers.
+        var noiseWindow: TimeInterval = 10
+        /// The noise floor is this percentile of recent frame energy. Tracking
+        /// the quiet tail rather than an average is the whole point — see the
+        /// note on `recentEnergies`.
+        var noiseFloorPercentile: Double = 0.15
+        /// The floor is never allowed above this share of the loudest recent
+        /// frame, so continuous speech cannot raise it to its own level.
+        var noiseFloorMaxShareOfPeak: Float = 0.25
     }
 
     var configuration: Configuration
@@ -48,8 +60,21 @@ struct VoiceActivitySegmenter {
         max(1, Int(configuration.trailingSilence / configuration.frameDuration))
     }
 
-    /// Rolling estimate of background noise, adapted only on non-speech frames.
-    private var noiseFloor: Float = 0.01
+    /// Recent frame energies, used to estimate the noise floor from the quiet
+    /// tail of the distribution.
+    ///
+    /// An earlier version kept an exponential average updated only on frames
+    /// classified as non-speech, which is circular: the classification depends
+    /// on the floor. Measured on a real meeting, that produced a death spiral —
+    /// speech quieter than the threshold was treated as noise, which pulled the
+    /// floor up toward speech level, which raised the threshold, which rejected
+    /// more speech. It detected 7 seconds of speech in a 180-second recording
+    /// that is almost entirely people talking.
+    ///
+    /// A percentile over a fixed window has no such feedback: it measures what
+    /// the room sounds like when nobody is talking, regardless of how the
+    /// current frame is classified.
+    private var recentEnergies: [Float] = []
 
     /// Samples not yet forming a whole analysis frame.
     private var leftover: [Float] = []
@@ -102,11 +127,20 @@ struct VoiceActivitySegmenter {
 
     private mutating func process(_ frame: [Float]) -> SpeechSegment? {
         let rms = Self.rms(frame)
-        let threshold = max(
-            noiseFloor * configuration.speechThresholdMultiplier,
-            configuration.absoluteSilenceRMS
-        )
-        let isSpeech = rms > threshold
+
+        recentEnergies.append(rms)
+        let windowFrames = Int(configuration.noiseWindow / configuration.frameDuration)
+        if recentEnergies.count > windowFrames {
+            recentEnergies.removeFirst(recentEnergies.count - windowFrames)
+        }
+
+        let floor = noiseFloorEstimate()
+        let attack = max(floor * configuration.speechThresholdMultiplier,
+                         configuration.absoluteSilenceRMS)
+        // Hysteresis: harder to start speaking than to keep speaking.
+        let release = max(attack * configuration.releaseRatio,
+                          configuration.absoluteSilenceRMS)
+        let isSpeech = rms > (isInSpeech ? release : attack)
         defer { position += frameSize }
 
         if isSpeech {
@@ -133,10 +167,6 @@ struct VoiceActivitySegmenter {
             }
             return nil
         }
-
-        // Adapt the noise floor only while quiet, so a long utterance cannot
-        // drag the threshold up and cut itself off.
-        noiseFloor = noiseFloor * 0.95 + rms * 0.05
 
         guard isInSpeech else {
             preroll.append(contentsOf: frame)
@@ -192,6 +222,27 @@ struct VoiceActivitySegmenter {
             startTime: startTime,
             endTime: endTime
         )
+    }
+
+    /// Noise floor as a low percentile of recent energy.
+    ///
+    /// Until the window has filled, fall back to the absolute floor rather than
+    /// guessing, so the opening seconds of a recording are not misjudged.
+    private func noiseFloorEstimate() -> Float {
+        guard recentEnergies.count >= 20 else { return configuration.absoluteSilenceRMS }
+        let sorted = recentEnergies.sorted()
+        let index = min(sorted.count - 1,
+                        max(0, Int(Double(sorted.count) * configuration.noiseFloorPercentile)))
+        let percentile = sorted[index]
+
+        // Cap the floor well below the loudest recent audio. If the window
+        // happens to contain no quiet frames — someone talking without pause,
+        // or a constant tone — the percentile *is* the speech, and an uncapped
+        // floor would rise to meet it and silence the detector. The cap makes
+        // the estimate degrade to "a fraction of the loudest thing here", which
+        // still separates speech from background.
+        let ceiling = (recentEnergies.max() ?? percentile) * configuration.noiseFloorMaxShareOfPeak
+        return min(percentile, ceiling)
     }
 
     private static func rms(_ samples: [Float]) -> Float {
