@@ -73,6 +73,7 @@ final class MeetingSession {
                 options: .init(audioDirectory: audioDirectory)
             )
             isRunning = true
+            DiagnosticLog.write("capture started, engine=\(engine.id) live=\(engine.supportsLiveTranscript)", category: "session")
 
             let config = TranscriptionConfig(
                 language: meeting.language.spoken,
@@ -87,6 +88,7 @@ final class MeetingSession {
                         await self.ingest(chunk)
                     }
                 } catch {
+                    DiagnosticLog.write("transcription pipeline failed: \(error)", category: "error")
                     await MainActor.run { self.errorMessage = error.localizedDescription }
                 }
             }
@@ -94,6 +96,7 @@ final class MeetingSession {
             startCompactionLoop()
         } catch {
             errorMessage = error.localizedDescription
+            DiagnosticLog.write("capture failed to start: \(error)", category: "error")
             log.error("Capture failed to start: \(error.localizedDescription, privacy: .public)")
         }
     }
@@ -116,6 +119,9 @@ final class MeetingSession {
         corrected.text = glossary.correct(chunk.text)
 
         if corrected.isFinal {
+            if transcript.isEmpty {
+                DiagnosticLog.write("first transcript chunk at \(Int(corrected.startTime))s", category: "session")
+            }
             transcript.append(corrected)
             await contextBuffer.append(corrected)
             accrueCost(for: corrected)

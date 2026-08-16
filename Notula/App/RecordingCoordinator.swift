@@ -22,11 +22,36 @@ final class RecordingCoordinator {
     private let client = LLMClient()
     private var ticker: Task<Void, Never>?
 
+    /// Shared engine instance, so the model loaded at launch is the same one
+    /// the first recording uses. Building a fresh engine per meeting would
+    /// throw away the prewarm and reintroduce the stall it exists to avoid.
+    private var localEngine: WhisperKitEngine?
+
     init(store: MeetingStore = .shared) {
         self.store = store
         try? store.seedBuiltInTemplatesIfNeeded()
         reload()
+        prewarmLocalEngine()
     }
+
+    /// Load the local model in the background at launch.
+    ///
+    /// Core ML specialises a model for this specific chip the first time it is
+    /// loaded, which measured in minutes for large-v3. Left until the first
+    /// recording, that entire wait lands the moment a meeting starts — the one
+    /// time the user cannot afford it. Doing it now costs an idle background
+    /// task and nothing else.
+    private func prewarmLocalEngine() {
+        let settings = AppSettings.shared
+        guard settings.engine == .whisperKit else { return }
+        let engine = WhisperKitEngine()
+        localEngine = engine
+        Task.detached(priority: .utility) {
+            await engine.warmUp(model: settings.whisperModel)
+        }
+    }
+
+    func clearStartupError() { startupError = nil }
 
     func reload() {
         meetings = (try? store.allMeetings()) ?? []
@@ -51,11 +76,16 @@ final class RecordingCoordinator {
         }
 
         let engine: any TranscriptionEngine
-        do {
-            engine = try EngineFactory.make(settings.engine, customBaseURL: settings.customSTTBaseURL)
-        } catch {
-            startupError = error.localizedDescription
-            return
+        if settings.engine == .whisperKit, let warmed = localEngine {
+            // Reuse the instance warmed at launch rather than loading again.
+            engine = warmed
+        } else {
+            do {
+                engine = try EngineFactory.make(settings.engine, customBaseURL: settings.customSTTBaseURL)
+            } catch {
+                startupError = error.localizedDescription
+                return
+            }
         }
 
         var meeting = Meeting(
@@ -80,13 +110,29 @@ final class RecordingCoordinator {
         session = newSession
 
         try? store.save(meeting)
+        DiagnosticLog.write("start: meeting=\(meeting.id) engine=\(engine.id) model=\(meeting.transcriptionModel ?? "-")")
+
         await newSession.start(audioDirectory: AppSettings.audioDirectory(for: meeting.id))
 
-        if let error = newSession.errorMessage {
+        if let error = newSession.errorMessage, !newSession.isRunning {
+            // Only tear down when capture genuinely never started. Releasing the
+            // session while it is recording deallocates the capture chain, which
+            // stops the microphone mid-sentence and leaves the meeting row
+            // orphaned with no end time and no transcript — the audio is simply
+            // lost. A transcription error is not a reason to throw away the
+            // recording; the audio is still on disk and still worth keeping.
+            DiagnosticLog.write("start FAILED before capture began: \(error)", category: "error")
             startupError = error
             session = nil
+            try? store.delete(meeting)
             return
         }
+        if let error = newSession.errorMessage {
+            // Capture is running; surface the problem but keep recording.
+            DiagnosticLog.write("start: non-fatal error while capturing: \(error)", category: "error")
+            startupError = error
+        }
+        DiagnosticLog.write("start: capture running")
         startTicker()
     }
 
@@ -97,6 +143,7 @@ final class RecordingCoordinator {
         ticker = nil
 
         await session.stop()
+        DiagnosticLog.write("stop: captured \(Int(session.meeting.duration))s, \(session.transcript.count) transcript chunks")
 
         var meeting = session.meeting
         meeting.notes = session.notes
@@ -104,7 +151,9 @@ final class RecordingCoordinator {
         try? store.append(session.transcript.map { TranscriptRecord(meetingID: meeting.id, chunk: $0) })
         try? store.saveChat(session.chat.messages, meetingID: meeting.id)
 
+        DiagnosticLog.write("stop: persisted, starting enhancement")
         await enhance(meeting: meeting, session: session)
+        DiagnosticLog.write("stop: enhancement finished")
 
         self.session = nil
         elapsed = 0
@@ -116,8 +165,12 @@ final class RecordingCoordinator {
     private func enhance(meeting: Meeting, session: MeetingSession) async {
         let settings = AppSettings.shared
         let templates = (try? store.templates()) ?? NoteTemplate.builtIns
+        // Falling back to `templates.first` picked whichever name sorted first
+        // — "1:1" — so an Indonesian meeting was written up with an English 1:1
+        // structure. In an Indonesian-first app the default has to be the
+        // Indonesian one.
         let template = templates.first { $0.id == meeting.templateID }
-            ?? templates.first
+            ?? templates.first { $0.name == NoteTemplate.notulenRapat.name }
             ?? NoteTemplate.notulenRapat
 
         isEnhancing = true

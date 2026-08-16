@@ -29,6 +29,16 @@ struct HallucinationFilter: Sendable {
         "sampai jumpa di video selanjutnya",
         "sampai jumpa di video berikutnya",
         "terima kasih sudah menonton",
+        // Observed on a real recording: Whisper emitted these over the quiet
+        // moments at the start and end of a meeting. They are sign-offs from
+        // its training data, not speech.
+        "selamat menikmati",
+        "selamat menonton",
+        "selamat menikmah",
+        "sampai jumpa",
+        "sampai jumpa lagi",
+        "selamat tinggal",
+        "silakan berlangganan",
         // English — the same artefact class.
         "thanks for watching",
         "thank you for watching",
@@ -86,6 +96,14 @@ struct HallucinationFilter: Sendable {
             .trimmingCharacters(in: CharacterSet.alphanumerics.inverted.subtracting(.whitespaces))
             .replacingOccurrences(of: #"[.,!?]"#, with: "", options: .regularExpression)
             .trimmingCharacters(in: .whitespaces)
+
+        // Whisper garbles its own artefacts — a real recording produced
+        // "Selamat menikmah" for "selamat menikmati" — so near-misses on short
+        // whole segments count too. Still whole-segment only.
+        if normalised.split(whereSeparator: \.isWhitespace).count <= 4,
+           Self.knownArtifacts.contains(where: { Self.isNearMatch(normalised, $0) }) {
+            return true
+        }
 
         // Whole-segment match only, so a genuine "terima kasih" inside a
         // sentence survives.
@@ -199,5 +217,42 @@ extension HallucinationFilter {
             n -= 1
         }
         return words.joined(separator: " ")
+    }
+}
+
+extension HallucinationFilter {
+    /// True when two short strings differ by at most a small edit distance,
+    /// relative to their length.
+    ///
+    /// Guarded to short segments by the caller: over long text this would be
+    /// both slow and far too eager.
+    static func isNearMatch(_ a: String, _ b: String) -> Bool {
+        if a == b { return true }
+        let lengthGap = abs(a.count - b.count)
+        guard lengthGap <= 3, min(a.count, b.count) >= 8 else { return false }
+        let budget = max(1, min(a.count, b.count) / 6)
+        return editDistance(Array(a), Array(b), limit: budget) <= budget
+    }
+
+    /// Levenshtein distance, abandoned once it exceeds `limit`.
+    static func editDistance(_ a: [Character], _ b: [Character], limit: Int) -> Int {
+        if a.isEmpty { return b.count }
+        if b.isEmpty { return a.count }
+
+        var previous = Array(0...b.count)
+        var current = [Int](repeating: 0, count: b.count + 1)
+
+        for i in 1...a.count {
+            current[0] = i
+            var rowMin = current[0]
+            for j in 1...b.count {
+                let cost = a[i - 1] == b[j - 1] ? 0 : 1
+                current[j] = min(previous[j] + 1, current[j - 1] + 1, previous[j - 1] + cost)
+                rowMin = min(rowMin, current[j])
+            }
+            if rowMin > limit { return limit + 1 }
+            swap(&previous, &current)
+        }
+        return previous[b.count]
     }
 }

@@ -110,3 +110,35 @@ struct PhraseRepetitionTests {
         #expect(result.coverage > 0.9)
     }
 }
+
+/// Artefacts observed on a real recording made with the finished app.
+struct ObservedArtifactTests {
+    let filter = HallucinationFilter()
+
+    @Test("Sign-offs Whisper emitted over real quiet audio are dropped")
+    func dropsObservedArtifacts() {
+        #expect(filter.clean("Selamat menikmati.") == nil)
+        #expect(filter.clean("Sampai jumpa") == nil)
+    }
+
+    @Test("Garbled variants are caught too")
+    func catchesGarbledVariant() {
+        // Whisper produced this exact misspelling in a live recording.
+        #expect(filter.clean("Selamat menikmah.") == nil)
+    }
+
+    @Test("Similar-looking real speech is not dropped")
+    func doesNotOverreach() {
+        // Close in spelling to an artefact, but a real thing to say.
+        let real = "selamat pagi semuanya"
+        #expect(filter.clean(real) == real)
+        let alsoReal = "selamat datang di meeting hari ini"
+        #expect(filter.clean(alsoReal) == alsoReal)
+    }
+
+    @Test("A real sentence containing an artefact phrase survives")
+    func keepsArtifactInsideRealSentence() {
+        let real = "oke sampai jumpa minggu depan ya setelah deploy selesai"
+        #expect(filter.clean(real) == real)
+    }
+}

@@ -21,10 +21,46 @@ struct MeetingListView: View {
             }
             .searchable(text: $search, prompt: "Search meetings and transcripts")
             .navigationSplitViewColumnWidth(min: 240, ideal: 280)
+            .safeAreaInset(edge: .bottom) {
+                recordButton.padding(10)
+            }
         } detail: {
             detail
         }
         .onAppear { recorder.reload() }
+        .alert(
+            "Could not start recording",
+            isPresented: .constant(recorder.startupError != nil),
+            presenting: recorder.startupError
+        ) { _ in
+            Button("OK") { recorder.clearStartupError() }
+        } message: { error in
+            Text(error)
+        }
+    }
+
+    /// Primary action, available wherever the user happens to be looking.
+    private var recordButton: some View {
+        Button {
+            Task {
+                if recorder.isRecording {
+                    await recorder.stop()
+                } else {
+                    await recorder.start()
+                    selection = recorder.session?.meeting.id
+                }
+            }
+        } label: {
+            Label(
+                recorder.isRecording ? "Stop Recording" : "Start Recording",
+                systemImage: recorder.isRecording ? "stop.fill" : "record.circle"
+            )
+            .frame(maxWidth: .infinity)
+        }
+        .controlSize(.large)
+        .buttonStyle(.borderedProminent)
+        .tint(recorder.isRecording ? .red : .accentColor)
+        .keyboardShortcut("r", modifiers: [.command, .shift])
     }
 
     private var filteredMeetings: [Meeting] {

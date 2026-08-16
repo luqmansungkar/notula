@@ -27,6 +27,11 @@ enum NotulaMain {
 
 struct NotulaApp: App {
     @State private var recorder = RecordingCoordinator()
+    @Environment(\.openWindow) private var openWindow
+
+    private func openWindowOnFirstRun() {
+        NSApplication.shared.activate(ignoringOtherApps: true)
+    }
 
     var body: some Scene {
         MenuBarExtra {
@@ -38,6 +43,12 @@ struct NotulaApp: App {
 
         Window("Notula", id: "main") {
             MeetingListView(recorder: recorder)
+                .task {
+                    // A menu-bar-only app with no window and no Dock icon is
+                    // invisible on first run, especially on a Mac whose menu bar
+                    // is full enough that macOS hides the overflow.
+                    if recorder.meetings.isEmpty { openWindowOnFirstRun() }
+                }
         }
         .defaultSize(width: 1100, height: 720)
         .commands {
