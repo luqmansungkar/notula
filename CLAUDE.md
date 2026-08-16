@@ -1,0 +1,88 @@
+# Notula
+
+Native macOS meeting notepad, Indonesian-first. SwiftUI, Swift 6 strict
+concurrency, no Electron. See `CONTRIBUTING.md` for the fuller version of this.
+
+## Commands
+
+```bash
+xcodegen generate            # after ANY file add/remove — see traps below
+./scripts/build.sh           # Debug build (project-local DerivedData)
+./scripts/build.sh test      # run tests
+CONFIG=Release ./scripts/build.sh
+./scripts/make-dmg.sh        # release DMG
+```
+
+Full transcript of the last build is in `build.log`; the filtered console output
+hides failures that do not match its grep.
+
+### Type-check without a full build
+
+A full build compiles WhisperKit and takes minutes. Everything except
+`WhisperKitEngine.swift` depends only on system frameworks and checks in seconds:
+
+```bash
+find Notula -name '*.swift' ! -name 'WhisperKitEngine.swift' -print0 \
+  | xargs -0 swiftc -typecheck -swift-version 6 \
+      -target arm64-apple-macosx14.4 -sdk "$(xcrun --show-sdk-path --sdk macosx)"
+```
+
+Use this for iteration; run the real build before claiming anything works.
+
+## Traps that waste hours
+
+Each of these fails *silently* or looks like something else entirely.
+
+- **Unsigned builds record silence.** Core Audio process taps need a real signing
+  identity. Without one there is no permission prompt and the tap delivers
+  correctly-sized buffers of zeros forever. It is indistinguishable from working
+  code — check levels, not callback counts.
+- **Diagnostics must launch via LaunchServices.** `open -a Notula.app --args …`,
+  not the binary path. Run directly from a shell and macOS attributes the TCC
+  request to the terminal, so the tap is fed silence with no prompt.
+- **`xcodegen generate` enumerates sources when it runs.** Add a file without
+  re-running it and the file is silently not compiled — the error is "cannot find
+  X in scope" for code you just wrote.
+- **A timed-out `xcodebuild` keeps running** and holds the XCBuild lock, so every
+  later build blocks behind it. `scripts/build.sh` uses project-local DerivedData
+  to avoid colliding with an open Xcode, but a stray process still needs killing.
+- **`Logger` output never reaches `log show`** — it stays in an in-memory ring
+  buffer. Use `DiagnosticLog.write`, which appends to
+  `~/Library/Application Support/Notula/notula.log`.
+
+## Audio path invariants
+
+Breaking any of these loses user speech, which is the one unrecoverable failure.
+
+- The IOProc buffer is valid **only inside its callback**. Resample there; never
+  hand the buffer to another thread or actor.
+- Microphone and system audio stay **separate end to end**. That is what makes
+  "me" vs "them" exact without diarization.
+- **Audio is never dropped for downstream work.** A slow model or stalled network
+  call is recoverable; lost speech is not. The segment stream is unbounded on
+  purpose.
+- Transcription errors must **not** tear down a running capture. Only teardown
+  when capture never started.
+
+## Layout
+
+| Path | What |
+|---|---|
+| `Notula/Audio/` | Process tap, mic, resampling, VAD |
+| `Notula/Transcription/` | Engine protocol + WhisperKit, ElevenLabs, Deepgram, OpenAI-compatible |
+| `Notula/LLM/` | Chat completions, live context buffer, meeting chat, enhancer |
+| `Notula/Storage/` | GRDB schema, records, settings, Keychain, Markdown export |
+| `Notula/Indonesian/` | Language profile, glossary, templates |
+| `tools/make-icon.swift` | Generates the app icon; re-run + `iconutil` to change it |
+
+## Conventions
+
+- API keys live in the **Keychain** (`KeychainStore`), never `UserDefaults`.
+- Local transcription is the **default**; cloud engines are opt-in. Do not change
+  that without asking — it is the app's privacy posture, not a tuning choice.
+- The Indonesian behaviour is a **feature, not config**: language is forced rather
+  than detected, and English technical terms are preserved deliberately.
+- Tests exist mostly where a mistake is silent — VAD boundaries, catch-up window
+  arithmetic, hallucination filtering, Markdown parsing. Several came from real
+  recordings doing something no unit test would have guessed. If you fix a bug
+  found on real audio, leave a test and say what the audio did.
