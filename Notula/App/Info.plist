@@ -28,8 +28,11 @@
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Notula records your voice so your side of the meeting appears in the transcript.</string>
 
-	<!-- Menu bar app: no Dock icon, no default window on launch. -->
+	<!-- Menu-bar-only (LSUIElement) was tried first and made the app genuinely
+	     hard to launch: no Dock icon, no Spotlight-launchable window, and macOS
+	     hides menu-bar overflow on a full menu bar. It now appears in the Dock
+	     and keeps the menu-bar item, which is what most meeting apps do. -->
 	<key>LSUIElement</key>
-	<true/>
+	<false/>
 </dict>
 </plist>
