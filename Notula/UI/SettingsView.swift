@@ -25,16 +25,16 @@ struct TranscriptionSettings: View {
     var body: some View {
         Form {
             Section {
-                Picker("Engine", selection: $settings.engine) {
+                Picker("Engine", selection: $settings.liveEngine) {
                     ForEach(EngineChoice.allCases) { choice in
                         Text(choice.displayName).tag(choice)
                     }
                 }
-                Text(settings.engine.guidance)
+                Text(settings.liveEngine.guidance)
                     .font(.callout)
                     .foregroundStyle(.secondary)
 
-                if !settings.engine.supportsLiveQA {
+                if !settings.liveEngine.supportsLiveQA {
                     Label(
                         "This engine returns text only after recording stops, so \"What did I miss?\" is unavailable during meetings.",
                         systemImage: "exclamationmark.triangle"
@@ -42,10 +42,8 @@ struct TranscriptionSettings: View {
                     .font(.callout)
                     .foregroundStyle(.orange)
                 }
-            }
 
-            if settings.engine == .whisperKit {
-                Section("Model") {
+                if settings.liveEngine == .whisperKit {
                     Picker("Whisper model", selection: $settings.whisperModel) {
                         ForEach(WhisperModels.available, id: \.self) { model in
                             Text(WhisperModels.displayName(model)).tag(model)
@@ -55,28 +53,102 @@ struct TranscriptionSettings: View {
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
+            } header: {
+                Text("While recording")
+            } footer: {
+                Text("""
+                    Produces the transcript you watch during the meeting and the \
+                    one \"What did I miss?\" reads. Speed matters more than \
+                    perfection here.
+                    """)
+                .font(.callout)
             }
 
-            if let account = settings.engine.keychainAccount {
-                Section("API key") {
+            Section {
+                Toggle("Re-transcribe when recording stops", isOn: $settings.finalPassEnabled)
+
+                if settings.finalPassEnabled {
+                    Picker("Final model", selection: $settings.finalPassEngine) {
+                        ForEach(settings.availableFinalPassEngines) { choice in
+                            Text(choice.displayName).tag(choice)
+                        }
+                    }
+                    Text(settings.finalPassEngine.finalPassGuidance)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+            } header: {
+                Text("After recording")
+            } footer: {
+                Text("""
+                    Live transcription sends audio one utterance at a time, so \
+                    each is transcribed with no surrounding conversation. \
+                    Transcribing the finished recording in one pass restores \
+                    that context — mainly consistent spelling of names and \
+                    better sentence boundaries. This version is what gets saved \
+                    and summarised.
+
+                    A common setup is a local live transcript with an accurate \
+                    cloud final pass: instant during the meeting, free while it \
+                    runs, and only paying the cloud once.
+                    """)
+                .font(.callout)
+            }
+
+            Section("Cost") {
+                LabeledContent("Estimated") {
+                    Text(settings.estimatedCostPerHourUSD == 0
+                         ? "Free — nothing leaves this Mac"
+                         : String(format: "$%.2f per hour of meeting", settings.estimatedCostPerHourUSD))
+                        .foregroundStyle(settings.estimatedCostPerHourUSD == 0 ? .green : .primary)
+                }
+                if settings.finalPassEnabled,
+                   settings.liveEngine.costPerHourUSD > 0,
+                   settings.finalPassEngine.costPerHourUSD > 0 {
+                    Label(
+                        "Both passes use a paid engine, so every meeting is transcribed twice at full price. Using the local engine live avoids that.",
+                        systemImage: "info.circle"
+                    )
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                }
+            }
+
+            ForEach(neededKeys, id: \.self) { account in
+                Section("API key — \(account)") {
                     SecureField("API key", text: $apiKeyDraft)
-                        .onSubmit { settings.setAPIKey(apiKeyDraft, for: account) }
                     HStack {
-                        Button("Save") { settings.setAPIKey(apiKeyDraft, for: account) }
-                            .disabled(apiKeyDraft.isEmpty)
+                        Button("Save") {
+                            settings.setAPIKey(apiKeyDraft, for: account)
+                            apiKeyDraft = ""
+                        }
+                        .disabled(apiKeyDraft.isEmpty)
                         if settings.hasAPIKey(for: account) {
-                            Label("Key stored in Keychain", systemImage: "checkmark.seal")
+                            Label("Stored in Keychain", systemImage: "checkmark.seal")
                                 .font(.caption)
                                 .foregroundStyle(.green)
                         }
                     }
-                    if settings.engine == .openAICompatible {
-                        TextField("Base URL", text: $settings.customSTTBaseURL)
-                    }
+                }
+            }
+
+            if settings.liveEngine == .openAICompatible || settings.finalPassEngine == .openAICompatible {
+                Section("Custom endpoint") {
+                    TextField("Base URL", text: $settings.customSTTBaseURL)
                 }
             }
         }
         .formStyle(.grouped)
+    }
+
+    /// Keys actually required by the current configuration, so the pane does not
+    /// ask for credentials the user has no need to provide.
+    private var neededKeys: [String] {
+        var accounts: [String] = []
+        if let a = settings.liveEngine.keychainAccount { accounts.append(a) }
+        if settings.finalPassEnabled, let a = settings.finalPassEngine.keychainAccount,
+           !accounts.contains(a) { accounts.append(a) }
+        return accounts
     }
 }
 

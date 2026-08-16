@@ -51,4 +51,35 @@ enum EngineChoice: String, Codable, Sendable, CaseIterable, Identifiable {
     /// False for batch engines — surfaced in Settings so the user understands
     /// why picking one disables the Ask panel.
     var supportsLiveQA: Bool { self != .openAICompatible }
+
+    /// Whether this engine can re-transcribe a finished recording in one pass.
+    var supportsFinalPass: Bool {
+        switch self {
+        case .whisperKit, .elevenLabs: true
+        case .deepgram, .openAICompatible: false
+        }
+    }
+
+    /// Approximate USD per hour of audio, for the estimate shown in Settings.
+    var costPerHourUSD: Double {
+        switch self {
+        case .whisperKit: 0
+        case .elevenLabs: 0.40
+        case .deepgram: 0.35
+        case .openAICompatible: 0.36
+        }
+    }
+
+    /// One line explaining what this engine is good for as a *final* pass,
+    /// where latency is irrelevant and only accuracy counts.
+    var finalPassGuidance: String {
+        switch self {
+        case .whisperKit:
+            "Free and private. Better than its own live output, because whole-file context keeps names consistent, but still behind Scribe on Indonesian."
+        case .elevenLabs:
+            "The most accurate option for Bahasa Indonesia, and it separates speakers. Recommended for the transcript you keep."
+        case .deepgram, .openAICompatible:
+            "Not available as a final pass."
+        }
+    }
 }

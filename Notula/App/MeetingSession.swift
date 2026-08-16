@@ -61,7 +61,6 @@ final class MeetingSession {
     }
 
     var supportsLiveQA: Bool { engine.supportsLiveTranscript }
-    var supportsFinalPass: Bool { engine.supportsFinalPass }
     var isUsingCloudEngine: Bool { engine.requiresNetwork }
 
     // MARK: - Lifecycle
@@ -201,7 +200,11 @@ extension MeetingSession {
     ///
     /// Failure is non-fatal by design: the live transcript is already saved, so
     /// the worst case is keeping the transcript we had.
-    func runFinalPass(glossary: Glossary) async -> Bool {
+    /// - Parameter engine: the final-pass engine, which need not be the one
+    ///   used live. Pairing a free local live transcript with an accurate cloud
+    ///   final pass is cheaper than using the cloud for both and faster during
+    ///   the meeting.
+    func runFinalPass(using engine: any TranscriptionEngine, glossary: Glossary) async -> Bool {
         guard engine.supportsFinalPass, let directory = audioDirectory else { return false }
 
         let files: [(source: AudioSource, url: URL)] = [
@@ -224,7 +227,7 @@ extension MeetingSession {
                 corrected.text = glossary.correct(chunk.text)
                 return corrected
             }
-            DiagnosticLog.write("final pass replaced transcript: \(refined.count) chunks", category: "session")
+            DiagnosticLog.write("final pass (\(engine.id)) replaced transcript: \(refined.count) chunks", category: "session")
             return true
         } catch {
             DiagnosticLog.write("final pass failed, keeping live transcript: \(error)", category: "error")

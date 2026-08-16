@@ -240,3 +240,70 @@ extension WhisperKitEngine {
         }
     }
 }
+
+extension WhisperKitEngine {
+    nonisolated var supportsFinalPass: Bool { true }
+
+    /// Re-transcribe the finished recording in one pass.
+    ///
+    /// Whisper conditions each 30-second window on the text it produced for the
+    /// previous one, so a whole file gives it continuity that isolated
+    /// utterances cannot: consistent spelling of a name it has already seen, and
+    /// sentence boundaries that do not restart at every pause. The live
+    /// transcript deliberately gives that up in exchange for immediacy; this
+    /// pass takes it back once immediacy no longer matters.
+    func finalPass(
+        audioFiles: [(source: AudioSource, url: URL)],
+        config: TranscriptionConfig
+    ) async throws -> [TranscriptChunk] {
+        try await prepare(model: config.model)
+        guard let pipe else { return [] }
+
+        let filter = HallucinationFilter()
+        let glossary = Glossary(terms: config.glossaryTerms.map { GlossaryTerm(term: $0) })
+        var chunks: [TranscriptChunk] = []
+
+        for entry in audioFiles {
+            // Header-only WAV: that side never produced audio.
+            let attributes = try? FileManager.default.attributesOfItem(atPath: entry.url.path)
+            let size = (attributes?[.size] as? Int) ?? 0
+            guard size > 1024 else { continue }
+
+            var options = decodingOptions(for: config, pipe: pipe)
+            // Whole-file work is not latency-sensitive, so pay for the quality
+            // knobs the live path skips.
+            options.wordTimestamps = false
+            options.temperatureFallbackCount = 5
+
+            // Incremental loading keeps memory flat on a long meeting rather
+            // than materialising an hour of samples at once.
+            let inputOptions = AudioInputOptions(audioLoadingMode: .incremental)
+            let results = try await pipe.transcribe(
+                audioPath: entry.url.path,
+                audioInputOptions: inputOptions,
+                decodeOptions: options
+            )
+
+            for result in results {
+                for segment in result.segments {
+                    let raw = segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if segment.noSpeechProb > Self.noSpeechProbLimit,
+                       raw.split(whereSeparator: \.isWhitespace).count <= Self.shortSegmentWordLimit {
+                        continue
+                    }
+                    guard let cleaned = filter.clean(raw) else { continue }
+                    chunks.append(TranscriptChunk(
+                        segmentID: UUID(),
+                        source: entry.source,
+                        text: glossary.correct(cleaned),
+                        startTime: Double(segment.start),
+                        endTime: Double(segment.end),
+                        isFinal: true,
+                        confidence: Double(exp(segment.avgLogprob))
+                    ))
+                }
+            }
+        }
+        return chunks.sorted { $0.startTime < $1.startTime }
+    }
+}

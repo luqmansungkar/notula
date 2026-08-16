@@ -45,7 +45,7 @@ final class RecordingCoordinator {
     /// task and nothing else.
     private func prewarmLocalEngine() {
         let settings = AppSettings.shared
-        guard settings.engine == .whisperKit else { return }
+        guard settings.liveEngine == .whisperKit else { return }
         let engine = WhisperKitEngine()
         localEngine = engine
         Task.detached(priority: .utility) {
@@ -78,12 +78,12 @@ final class RecordingCoordinator {
         }
 
         let engine: any TranscriptionEngine
-        if settings.engine == .whisperKit, let warmed = localEngine {
+        if settings.liveEngine == .whisperKit, let warmed = localEngine {
             // Reuse the instance warmed at launch rather than loading again.
             engine = warmed
         } else {
             do {
-                engine = try EngineFactory.make(settings.engine, customBaseURL: settings.customSTTBaseURL)
+                engine = try EngineFactory.make(settings.liveEngine, customBaseURL: settings.customSTTBaseURL)
             } catch {
                 startupError = error.localizedDescription
                 return
@@ -96,7 +96,7 @@ final class RecordingCoordinator {
             audioDirectoryName: "",
             language: settings.language,
             transcriptionEngineID: engine.id,
-            transcriptionModel: settings.engine == .whisperKit ? settings.whisperModel : nil
+            transcriptionModel: settings.liveEngine == .whisperKit ? settings.whisperModel : nil
         )
         meeting.audioDirectoryName = meeting.id.uuidString
 
@@ -156,12 +156,16 @@ final class RecordingCoordinator {
         try? store.append(session.transcript.map { TranscriptRecord(meetingID: meeting.id, chunk: $0) })
         try? store.saveChat(session.chat.messages, meetingID: meeting.id)
 
-        // Then re-transcribe the complete recording, where the engine supports
-        // it, and replace the live transcript with the better result.
-        if session.supportsFinalPass {
+        // Then re-transcribe the complete recording with the configured
+        // final-pass engine, which may differ from the live one.
+        let settings = AppSettings.shared
+        if settings.finalPassEnabled, settings.finalPassEngine.supportsFinalPass,
+           let finalEngine = try? EngineFactory.make(
+               settings.finalPassEngine, customBaseURL: settings.customSTTBaseURL) {
             isRefiningTranscript = true
+            DiagnosticLog.write("stop: final pass with \(settings.finalPassEngine.rawValue)")
             let glossary = (try? store.glossary()) ?? Glossary()
-            if await session.runFinalPass(glossary: glossary) {
+            if await session.runFinalPass(using: finalEngine, glossary: glossary) {
                 try? store.replaceTranscript(
                     meetingID: meeting.id,
                     with: session.transcript.map { TranscriptRecord(meetingID: meeting.id, chunk: $0) }

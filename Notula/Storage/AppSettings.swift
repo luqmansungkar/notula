@@ -12,8 +12,29 @@ final class AppSettings {
 
     // MARK: Transcription
 
-    var engine: EngineChoice {
-        didSet { store(engine.rawValue, "engine") }
+    /// Engine used while recording, producing the transcript you watch and ask
+    /// questions of.
+    var liveEngine: EngineChoice {
+        didSet { store(liveEngine.rawValue, "liveEngine") }
+    }
+
+    /// Whether to re-transcribe the finished recording in one pass.
+    ///
+    /// Worth understanding rather than just toggling: live transcription sends
+    /// audio one utterance at a time, so each is transcribed with no
+    /// surrounding conversation. A second pass over the complete recording
+    /// restores that context, which mostly shows up as consistent spelling of
+    /// names and better sentence boundaries.
+    var finalPassEnabled: Bool {
+        didSet { defaults.set(finalPassEnabled, forKey: "finalPassEnabled") }
+    }
+
+    /// Engine used for that second pass. Free to differ from the live one — the
+    /// useful combination is a local live transcript with an accurate cloud
+    /// final pass, which costs less than using the cloud for both and is
+    /// faster live.
+    var finalPassEngine: EngineChoice {
+        didSet { store(finalPassEngine.rawValue, "finalPassEngine") }
     }
     var whisperModel: String {
         didSet { store(whisperModel, "whisperModel") }
@@ -43,7 +64,11 @@ final class AppSettings {
 
     private init() {
         let defaults = UserDefaults.standard
-        engine = EngineChoice(rawValue: defaults.string(forKey: "engine") ?? "") ?? .whisperKit
+        // Migrate the single-engine setting this replaced.
+        let legacy = defaults.string(forKey: "engine")
+        liveEngine = EngineChoice(rawValue: defaults.string(forKey: "liveEngine") ?? legacy ?? "") ?? .whisperKit
+        finalPassEnabled = defaults.object(forKey: "finalPassEnabled") as? Bool ?? false
+        finalPassEngine = EngineChoice(rawValue: defaults.string(forKey: "finalPassEngine") ?? "") ?? .whisperKit
         whisperModel = defaults.string(forKey: "whisperModel") ?? WhisperModels.default
         customSTTBaseURL = defaults.string(forKey: "customSTTBaseURL") ?? "https://api.openai.com/v1"
         language = Self.loadCodable(LanguageProfile.self, "language", defaults) ?? .default
@@ -94,5 +119,22 @@ final class AppSettings {
     private static func loadCodable<T: Decodable>(_ type: T.Type, _ key: String, _ defaults: UserDefaults) -> T? {
         guard let data = defaults.data(forKey: key) else { return nil }
         return try? JSONDecoder().decode(type, from: data)
+    }
+}
+
+extension AppSettings {
+    /// Estimated USD per hour of audio for the current configuration.
+    ///
+    /// Shown because a two-pass setup transcribes every meeting twice, and that
+    /// is not obvious from the toggles alone.
+    var estimatedCostPerHourUSD: Double {
+        var total = liveEngine.costPerHourUSD
+        if finalPassEnabled { total += finalPassEngine.costPerHourUSD }
+        return total
+    }
+
+    /// Engines valid as a final pass, given what is configured.
+    var availableFinalPassEngines: [EngineChoice] {
+        EngineChoice.allCases.filter(\.supportsFinalPass)
     }
 }
