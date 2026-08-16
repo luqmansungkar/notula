@@ -1,0 +1,153 @@
+import Foundation
+
+/// Writes each meeting to a plain Markdown file on disk.
+///
+/// The database is the app's own format; this is the copy other tools can read.
+/// A local-first app that traps your notes inside its own SQLite file has only
+/// moved the lock-in, so every meeting is mirrored to Markdown with YAML
+/// front-matter — the shape Obsidian, Bear, iA Writer, static site generators
+/// and `grep` all already understand.
+///
+/// Files are rewritten whenever the meeting changes, so the folder is always a
+/// faithful mirror rather than a one-off export the user has to remember to run.
+struct MarkdownExporter: Sendable {
+    /// Where the Markdown mirror lives.
+    static var notesDirectory: URL {
+        AppSettings.dataDirectory.appending(path: "Notes", directoryHint: .isDirectory)
+    }
+
+    /// Write (or rewrite) the file for one meeting, returning its location.
+    @discardableResult
+    static func export(
+        _ meeting: Meeting,
+        transcript: [TranscriptChunk],
+        chat: [ChatMessage] = []
+    ) throws -> URL {
+        let directory = notesDirectory
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+
+        // Remove any file previously written for this meeting under a different
+        // name, so renaming a meeting does not leave a stale duplicate behind.
+        removeStaleFiles(for: meeting.id, in: directory)
+
+        let url = directory.appending(path: filename(for: meeting))
+        try body(meeting, transcript: transcript, chat: chat)
+            .write(to: url, atomically: true, encoding: .utf8)
+        return url
+    }
+
+    static func remove(_ meeting: Meeting) {
+        removeStaleFiles(for: meeting.id, in: notesDirectory)
+    }
+
+    // MARK: - Naming
+
+    /// `2026-08-16 Roblox campaign [a88b2848].md`
+    ///
+    /// The date leads so the folder sorts chronologically; the short id lets a
+    /// rename find and replace the previous file without a schema change.
+    static func filename(for meeting: Meeting) -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd"
+        let date = formatter.string(from: meeting.startedAt)
+        return "\(date) \(sanitise(meeting.title)) [\(shortID(meeting.id))].md"
+    }
+
+    static func shortID(_ id: UUID) -> String {
+        String(id.uuidString.prefix(8)).lowercased()
+    }
+
+    /// Strip characters that are illegal in filenames or awkward in a shell.
+    static func sanitise(_ title: String) -> String {
+        let cleaned = title
+            .components(separatedBy: CharacterSet(charactersIn: "/\\:*?\"<>|\n\r\t"))
+            .joined(separator: " ")
+            .trimmingCharacters(in: .whitespaces)
+        let collapsed = cleaned.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        return collapsed.isEmpty ? "Untitled" : String(collapsed.prefix(60))
+    }
+
+    private static func removeStaleFiles(for id: UUID, in directory: URL) {
+        let marker = "[\(shortID(id))].md"
+        guard let files = try? FileManager.default.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: nil) else { return }
+        for file in files where file.lastPathComponent.hasSuffix(marker) {
+            try? FileManager.default.removeItem(at: file)
+        }
+    }
+
+    // MARK: - Content
+
+    static func body(_ meeting: Meeting, transcript: [TranscriptChunk], chat: [ChatMessage]) -> String {
+        var out = frontMatter(meeting)
+        out += "\n# \(meeting.title)\n"
+
+        if let enhanced = meeting.enhancedNotes, !enhanced.isEmpty {
+            out += "\n\(enhanced)\n"
+        }
+
+        let notes = meeting.notes.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !notes.isEmpty {
+            // Kept verbatim and clearly separated: these are the user's own
+            // words, and the write-up above is a model's interpretation of them.
+            out += "\n## Catatan asli / Original notes\n\n\(notes)\n"
+        }
+
+        let questions = chat.filter { $0.kind != .question || !$0.text.isEmpty }
+        if !questions.isEmpty {
+            out += "\n## Tanya jawab / Questions asked\n\n"
+            for message in chat {
+                switch message.kind {
+                case .question: out += "**Q:** \(message.text)\n\n"
+                case .answer: out += "\(message.text)\n\n"
+                case .catchUp: out += "> \(message.text.replacingOccurrences(of: "\n", with: "\n> "))\n\n"
+                }
+            }
+        }
+
+        if !transcript.isEmpty {
+            out += "\n## Transkrip / Transcript\n\n"
+            for chunk in transcript {
+                let who = chunk.speaker ?? (chunk.source == .me ? "Me" : "Them")
+                out += "**[\(LiveContextBuffer.timestamp(chunk.startTime))] \(who):** \(chunk.text)\n\n"
+            }
+        }
+        return out
+    }
+
+    static func frontMatter(_ meeting: Meeting) -> String {
+        let iso = ISO8601DateFormatter()
+        var lines = [
+            "---",
+            "title: \(yamlString(meeting.title))",
+            "date: \(iso.string(from: meeting.startedAt))",
+        ]
+        if meeting.endedAt != nil {
+            lines.append("duration_minutes: \(Int(meeting.duration / 60))")
+        }
+        lines.append("language: \(meeting.language.spoken.rawValue)")
+        if let engine = meeting.transcriptionEngineID {
+            lines.append("transcription_engine: \(engine)")
+        }
+        if let model = meeting.transcriptionModel {
+            lines.append("transcription_model: \(yamlString(model))")
+        }
+        if !meeting.attendees.isEmpty {
+            lines.append("attendees:")
+            lines += meeting.attendees.map { "  - \(yamlString($0))" }
+        }
+        lines.append("notula_id: \(meeting.id.uuidString)")
+        lines.append("---")
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    /// Quote anything YAML would otherwise misread — a title containing a colon
+    /// is the common case and silently breaks front-matter parsers.
+    static func yamlString(_ value: String) -> String {
+        let needsQuoting = value.contains(":") || value.contains("#")
+            || value.hasPrefix("-") || value.hasPrefix("[") || value.hasPrefix("{")
+            || value != value.trimmingCharacters(in: .whitespaces)
+        guard needsQuoting else { return value }
+        return "\"\(value.replacingOccurrences(of: "\"", with: "\\\""))\""
+    }
+}

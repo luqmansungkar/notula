@@ -55,6 +55,39 @@ final class RecordingCoordinator {
 
     func clearStartupError() { startupError = nil }
 
+    /// Rename a meeting.
+    ///
+    /// The generated title is a starting point, not a decision — it is derived
+    /// from the opening of the transcript and will sometimes name the wrong
+    /// topic. The user's own title always wins, and the Markdown mirror follows
+    /// it.
+    func rename(_ meeting: Meeting, to title: String) {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != meeting.title else { return }
+        var updated = meeting
+        updated.title = trimmed
+        try? store.save(updated)
+        exportMarkdown(updated)
+        reload()
+    }
+
+    func delete(_ meeting: Meeting) {
+        MarkdownExporter.remove(meeting)
+        try? store.delete(meeting)
+        reload()
+    }
+
+    /// Keep the Markdown mirror in step with the database.
+    func exportMarkdown(_ meeting: Meeting) {
+        let transcript = ((try? store.transcript(for: meeting.id)) ?? []).map(\.chunk)
+        let chat = (try? store.chat(for: meeting.id)) ?? []
+        do {
+            try MarkdownExporter.export(meeting, transcript: transcript, chat: chat)
+        } catch {
+            DiagnosticLog.write("markdown export failed: \(error)", category: "error")
+        }
+    }
+
     func reload() {
         meetings = (try? store.allMeetings()) ?? []
     }
@@ -175,6 +208,10 @@ final class RecordingCoordinator {
             isRefiningTranscript = false
         }
 
+        // Name the meeting before writing it up, so the list is navigable even
+        // if enhancement fails.
+        await retitle(&meeting, session: session)
+
         DiagnosticLog.write("stop: persisted, starting enhancement")
         await enhance(meeting: meeting, session: session)
         DiagnosticLog.write("stop: enhancement finished")
@@ -182,6 +219,23 @@ final class RecordingCoordinator {
         self.session = nil
         elapsed = 0
         reload()
+    }
+
+    /// Replace the placeholder timestamp title with one drawn from the content.
+    private func retitle(_ meeting: inout Meeting, session: MeetingSession) async {
+        let settings = AppSettings.shared
+        let generator = TitleGenerator(client: client)
+        guard let title = await generator.title(
+            notes: session.notes,
+            transcript: session.transcript,
+            language: meeting.language,
+            endpoint: settings.liveEndpoint,
+            apiKey: settings.liveEndpoint.keychainAccount.flatMap { KeychainStore.get($0) }
+        ) else { return }
+
+        meeting.title = title
+        try? store.save(meeting)
+        DiagnosticLog.write("stop: titled \"\(title)\"")
     }
 
     // MARK: - Enhancement
@@ -232,6 +286,7 @@ final class RecordingCoordinator {
 
         updated.enhancedNotes = accumulated.isEmpty ? nil : accumulated
         try? store.save(updated)
+        exportMarkdown(updated)
     }
 
     // MARK: - Helpers
