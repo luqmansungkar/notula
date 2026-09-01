@@ -27,6 +27,16 @@ struct Meeting: Identifiable, Codable, Sendable, Hashable {
     /// The enhanced write-up, once generated.
     var enhancedNotes: String?
 
+    /// Why the last attempt to transcribe or write up this meeting failed, if
+    /// it did.
+    ///
+    /// Persisted rather than shown once and forgotten. A failure that only
+    /// existed in a dismissed alert is one the user cannot act on afterwards,
+    /// and both inputs outlive the failure — the audio stays on disk and the
+    /// transcript stays in the database — so every one of these is retryable.
+    var transcriptionError: String?
+    var writeUpError: String?
+
     // Reserved for calendar integration. Nullable from the start so adding it
     // later is a migration rather than a refactor.
     var calendarEventID: String?

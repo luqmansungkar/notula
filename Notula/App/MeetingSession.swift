@@ -198,20 +198,15 @@ extension MeetingSession {
     /// served its purpose by then — it is what made the meeting feel responsive
     /// and answered questions mid-call.
     ///
-    /// Failure is non-fatal by design: the live transcript is already saved, so
-    /// the worst case is keeping the transcript we had.
+    /// Throws rather than swallowing failure: the live transcript is already
+    /// saved, so the worst case is keeping the transcript we had — but the
+    /// caller needs the reason, both to record it and to offer a retry.
     /// - Parameter engine: the final-pass engine, which need not be the one
     ///   used live. Pairing a free local live transcript with an accurate cloud
     ///   final pass is cheaper than using the cloud for both and faster during
     ///   the meeting.
-    func runFinalPass(using engine: any TranscriptionEngine, glossary: Glossary) async -> Bool {
-        guard engine.supportsFinalPass, let directory = audioDirectory else { return false }
-
-        let files: [(source: AudioSource, url: URL)] = [
-            (.them, directory.appending(path: "system.wav")),
-            (.me, directory.appending(path: "mic.wav")),
-        ].filter { FileManager.default.fileExists(atPath: $0.url.path) }
-        guard !files.isEmpty else { return false }
+    func runFinalPass(using engine: any TranscriptionEngine, glossary: Glossary) async throws {
+        guard let directory = audioDirectory else { throw FinalPassRunner.Failure.noAudio }
 
         let config = TranscriptionConfig(
             language: meeting.language.spoken,
@@ -219,19 +214,14 @@ extension MeetingSession {
             model: meeting.transcriptionModel
         )
 
-        do {
-            let refined = try await engine.finalPass(audioFiles: files, config: config)
-            guard !refined.isEmpty else { return false }
-            transcript = refined.map { chunk in
-                var corrected = chunk
-                corrected.text = glossary.correct(chunk.text)
-                return corrected
-            }
-            DiagnosticLog.write("final pass (\(engine.id)) replaced transcript: \(refined.count) chunks", category: "session")
-            return true
-        } catch {
-            DiagnosticLog.write("final pass failed, keeping live transcript: \(error)", category: "error")
-            return false
-        }
+        transcript = try await FinalPassRunner.run(
+            engine: engine,
+            audioDirectory: directory,
+            config: config,
+            glossary: glossary
+        )
+        DiagnosticLog.write(
+            "final pass (\(engine.id)) replaced transcript: \(transcript.count) chunks",
+            category: "session")
     }
 }

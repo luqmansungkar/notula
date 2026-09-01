@@ -21,6 +21,14 @@ enum NotulaMain {
             }
             TranscribeDiagnostic.run(path: arguments[index + 1], language: language)
         }
+
+        if let index = arguments.firstIndex(of: "--final-pass-test"), arguments.count > index + 1 {
+            var choice = EngineChoice.whisperKit
+            if let flag = arguments.firstIndex(of: "--engine"), arguments.count > flag + 1 {
+                choice = EngineChoice(rawValue: arguments[flag + 1]) ?? .whisperKit
+            }
+            FinalPassDiagnostic.run(directory: arguments[index + 1], engine: choice)
+        }
         NotulaApp.main()
     }
 }

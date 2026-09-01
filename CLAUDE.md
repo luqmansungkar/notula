@@ -27,7 +27,23 @@ find Notula -name '*.swift' ! -name 'WhisperKitEngine.swift' -print0 \
       -target arm64-apple-macosx14.4 -sdk "$(xcrun --show-sdk-path --sdk macosx)"
 ```
 
-Use this for iteration; run the real build before claiming anything works.
+Note the exclusion list has to grow for anything importing GRDB
+(`Records.swift`, `Database.swift`), which then takes `MeetingStore` out of
+scope for the UI. Use this for iteration; run the real build before claiming
+anything works.
+
+### Diagnostics
+
+Launch via LaunchServices (`open -a Notula.app --args …`), never the binary path:
+
+```bash
+--capture-test 20                        # record both streams, report levels
+--transcribe-test file.wav --language id # compare engines on one file
+--final-pass-test <audio-dir> --engine elevenLabs   # re-transcribe a saved meeting
+```
+
+`--final-pass-test` runs exactly what the retry button runs, over the WAVs in
+`~/Library/Application Support/Notula/Audio/<meeting-id>/`.
 
 ## Traps that waste hours
 
@@ -46,6 +62,19 @@ Each of these fails *silently* or looks like something else entirely.
 - **A timed-out `xcodebuild` keeps running** and holds the XCBuild lock, so every
   later build blocks behind it. `scripts/build.sh` uses project-local DerivedData
   to avoid colliding with an open Xcode, but a stray process still needs killing.
+- **A protocol member declared only in an extension is dispatched statically.**
+  Engines are held as `any TranscriptionEngine`. `supportsFinalPass` and
+  `finalPass` lived only in the protocol extension, so every call through the
+  existential took the default — `false` and `[]`. Two-pass transcription was
+  switched on in Settings, logged that it ran, and did nothing at all for the
+  life of the feature. Anything an engine is meant to override belongs in the
+  protocol body, not just the extension.
+- **A deferred GRDB migration audits the whole database on the way out.** The
+  default `foreignKeyChecks: .deferred` disables foreign keys, runs the
+  migration, then checks every row in the file. A database here already held
+  transcript rows whose meeting was gone, so adding two nullable columns
+  became a `fatalError` on launch. Use `.immediate` for migrations that cannot
+  introduce a violation.
 - **`Logger` output never reaches `log show`** — it stays in an in-memory ring
   buffer. Use `DiagnosticLog.write`, which appends to
   `~/Library/Application Support/Notula/notula.log`.
@@ -82,6 +111,12 @@ Breaking any of these loses user speech, which is the one unrecoverable failure.
   that without asking — it is the app's privacy posture, not a tuning choice.
 - The Indonesian behaviour is a **feature, not config**: language is forced rather
   than detected, and English technical terms are preserved deliberately.
+- Transcription and enhancement are both **retryable after the fact**, and
+  their inputs are kept so they stay that way: audio lives until the meeting is
+  deleted, and the write-up is derived from rows in the database. A failure is
+  written to `Meeting.transcriptionError` / `writeUpError` rather than shown in
+  an alert, because an alert dismissed on the way past takes the only
+  explanation with it.
 - Tests exist mostly where a mistake is silent — VAD boundaries, catch-up window
   arithmetic, hallucination filtering, Markdown parsing. Several came from real
   recordings doing something no unit test would have guessed. If you fix a bug

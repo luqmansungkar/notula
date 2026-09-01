@@ -13,10 +13,28 @@ final class RecordingCoordinator {
     private(set) var meetings: [Meeting] = []
     private(set) var elapsed: TimeInterval = 0
     private(set) var startupError: String?
-    /// Set while the write-up streams in after a meeting ends.
-    private(set) var isEnhancing = false
-    /// Set while the finished recording is re-transcribed in one pass.
-    private(set) var isRefiningTranscript = false
+
+    /// What long-running work is in flight, per meeting.
+    ///
+    /// Keyed by meeting rather than held as a pair of global flags, because
+    /// retries happen on meetings that finished long ago: the user can be
+    /// re-transcribing Tuesday's call while Thursday's is still recording, and
+    /// one global "is enhancing" flag would light up the wrong row.
+    private(set) var jobs: [Meeting.ID: Job] = [:]
+
+    enum Job: String, Sendable {
+        case transcribing
+        case writingUp
+
+        var description: String {
+            switch self {
+            case .transcribing: "Transcribing the recording…"
+            case .writingUp: "Writing up the meeting…"
+            }
+        }
+    }
+
+    func job(for id: Meeting.ID) -> Job? { jobs[id] }
 
     var isRecording: Bool { session?.isRunning ?? false }
 
@@ -182,6 +200,13 @@ final class RecordingCoordinator {
 
         var meeting = session.meeting
         meeting.notes = session.notes
+        // A meeting that captured audio but produced no text is a failure with
+        // no error attached to it — the engine simply never returned anything.
+        // Recording it as one is what makes the retry button appear, instead of
+        // leaving the user with an empty transcript and no way to act on it.
+        meeting.transcriptionError = session.transcript.isEmpty
+            ? "Nothing was transcribed while recording."
+            : nil
         try? store.save(meeting)
 
         // Persist the live transcript first, so a failed or slow final pass can
@@ -192,20 +217,28 @@ final class RecordingCoordinator {
         // Then re-transcribe the complete recording with the configured
         // final-pass engine, which may differ from the live one.
         let settings = AppSettings.shared
-        if settings.finalPassEnabled, settings.finalPassEngine.supportsFinalPass,
-           let finalEngine = try? EngineFactory.make(
-               settings.finalPassEngine, customBaseURL: settings.customSTTBaseURL) {
-            isRefiningTranscript = true
+        if settings.finalPassEnabled, settings.finalPassEngine.supportsFinalPass {
+            jobs[meeting.id] = .transcribing
             DiagnosticLog.write("stop: final pass with \(settings.finalPassEngine.rawValue)")
-            let glossary = (try? store.glossary()) ?? Glossary()
-            if await session.runFinalPass(using: finalEngine, glossary: glossary) {
-                try? store.replaceTranscript(
+            do {
+                let finalEngine = try EngineFactory.make(
+                    settings.finalPassEngine, customBaseURL: settings.customSTTBaseURL)
+                let glossary = (try? store.glossary()) ?? Glossary()
+                try await session.runFinalPass(using: finalEngine, glossary: glossary)
+                try store.replaceTranscript(
                     meetingID: meeting.id,
                     with: session.transcript.map { TranscriptRecord(meetingID: meeting.id, chunk: $0) }
                 )
+                meeting.transcriptionError = nil
                 DiagnosticLog.write("stop: transcript refined by final pass")
+            } catch {
+                // The live transcript is already saved, so this costs accuracy,
+                // never content. Keep the reason so it can be retried later.
+                meeting.transcriptionError = error.localizedDescription
+                DiagnosticLog.write("stop: final pass failed — \(error)", category: "error")
             }
-            isRefiningTranscript = false
+            jobs[meeting.id] = nil
+            try? store.save(meeting)
         }
 
         // Name the meeting before writing it up, so the list is navigable even
@@ -213,7 +246,7 @@ final class RecordingCoordinator {
         await retitle(&meeting, session: session)
 
         DiagnosticLog.write("stop: persisted, starting enhancement")
-        await enhance(meeting: meeting, session: session)
+        _ = await enhance(meeting, notes: session.notes, transcript: session.transcript)
         DiagnosticLog.write("stop: enhancement finished")
 
         self.session = nil
@@ -240,7 +273,31 @@ final class RecordingCoordinator {
 
     // MARK: - Enhancement
 
-    private func enhance(meeting: Meeting, session: MeetingSession) async {
+    /// Produce the write-up for a meeting and persist it.
+    ///
+    /// Takes the notes and transcript as arguments rather than reaching into a
+    /// `MeetingSession`, because it has to run in two situations: once when a
+    /// meeting ends, and again whenever the user retries. The second has no
+    /// session left — only rows in the database — and both must produce the
+    /// same thing.
+    @discardableResult
+    private func enhance(
+        _ meeting: Meeting,
+        notes: String,
+        transcript: [TranscriptChunk]
+    ) async -> Meeting {
+        let finals = transcript.filter(\.isFinal)
+        var updated = meeting
+
+        // Nothing to work from. Not an error — there is simply no meeting here
+        // to write up, and saying "failed" would invite a retry that cannot
+        // succeed.
+        guard !finals.isEmpty || !notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            updated.writeUpError = nil
+            try? store.save(updated)
+            return updated
+        }
+
         let settings = AppSettings.shared
         let templates = (try? store.templates()) ?? NoteTemplate.builtIns
         // Falling back to `templates.first` picked whichever name sorted first
@@ -251,42 +308,139 @@ final class RecordingCoordinator {
             ?? templates.first { $0.name == NoteTemplate.notulenRapat.name }
             ?? NoteTemplate.notulenRapat
 
-        isEnhancing = true
-        defer { isEnhancing = false }
+        jobs[meeting.id] = .writingUp
+        defer { jobs[meeting.id] = nil }
 
         let enhancer = Enhancer(client: client)
         let input = Enhancer.Input(
-            notes: session.notes,
-            transcript: session.transcript.filter(\.isFinal),
+            notes: notes,
+            transcript: finals,
             template: template,
             language: meeting.language,
             glossary: (try? store.glossary()) ?? Glossary(),
             meetingTitle: meeting.title,
             durationSeconds: meeting.duration
         )
+        let apiKey = settings.enhancementEndpoint.keychainAccount.flatMap { KeychainStore.get($0) }
 
-        var updated = meeting
         var accumulated = ""
-        do {
-            let stream = await enhancer.enhance(
-                input,
-                endpoint: settings.enhancementEndpoint,
-                apiKey: settings.enhancementEndpoint.keychainAccount.flatMap { KeychainStore.get($0) }
-            )
-            for try await delta in stream {
-                accumulated += delta
-                updated.enhancedNotes = accumulated
+        var failure: Error?
+
+        // Retried here rather than through `RetryPolicy.run`, because this one
+        // streams. Restarting after a few hundred tokens have already rendered
+        // would rewind the write-up in front of the user, so a mid-stream
+        // failure keeps what arrived and hands the rest to the user's own retry
+        // button. Only a failure before the first token is retried silently.
+        for attempt in 0..<RetryPolicy.attempts {
+            if attempt > 0 {
+                try? await Task.sleep(for: RetryPolicy.backoff[min(attempt - 1, RetryPolicy.backoff.count - 1)])
+                DiagnosticLog.write("enhance: attempt \(attempt + 1) of \(RetryPolicy.attempts)", category: "retry")
             }
-        } catch {
-            // The transcript and raw notes are already saved, so a failed
-            // write-up costs formatting, never content.
-            log.error("Enhancement failed: \(error.localizedDescription, privacy: .public)")
-            startupError = "Could not generate the write-up: \(error.localizedDescription)"
+
+            do {
+                let stream = await enhancer.enhance(
+                    input, endpoint: settings.enhancementEndpoint, apiKey: apiKey)
+                for try await delta in stream {
+                    accumulated += delta
+                    updated.enhancedNotes = accumulated
+                }
+                failure = nil
+                break
+            } catch {
+                failure = error
+                guard accumulated.isEmpty, RetryPolicy.isTransient(error) else { break }
+            }
         }
 
-        updated.enhancedNotes = accumulated.isEmpty ? nil : accumulated
+        if let failure {
+            // The transcript and raw notes are already saved, so a failed
+            // write-up costs formatting, never content.
+            log.error("Enhancement failed: \(failure.localizedDescription, privacy: .public)")
+            DiagnosticLog.write("enhance failed: \(failure)", category: "error")
+        }
+
+        if failure != nil, meeting.enhancedNotes != nil {
+            // A retry that died part-way must not replace a complete write-up
+            // with a truncated one. The user pressed retry to improve on what
+            // they had, and losing it to a network blip is strictly worse than
+            // the failure they were trying to fix.
+            updated.enhancedNotes = meeting.enhancedNotes
+        } else {
+            updated.enhancedNotes = accumulated.isEmpty ? nil : accumulated
+        }
+        updated.writeUpError = failure?.localizedDescription
         try? store.save(updated)
         exportMarkdown(updated)
+        reload()
+        return updated
+    }
+
+    // MARK: - Retry
+
+    /// Re-transcribe a finished meeting from the audio still on disk.
+    ///
+    /// Everything a transcription needs outlives the recording session, so this
+    /// works on any meeting in the list, however old — including one whose live
+    /// transcription failed outright and left nothing behind.
+    ///
+    /// - Parameter choice: the engine to use. Defaults to whatever the settings
+    ///   imply, but is overridable, because the usual reason a transcription
+    ///   failed is the engine itself — an expired key, a cloud outage — and the
+    ///   useful next move is to try a different one rather than the same one
+    ///   again.
+    func retryTranscription(_ meeting: Meeting, using choice: EngineChoice? = nil) async {
+        guard jobs[meeting.id] == nil else { return }
+
+        let settings = AppSettings.shared
+        let choice = choice ?? settings.retranscriptionEngine
+        var updated = meeting
+        jobs[meeting.id] = .transcribing
+        DiagnosticLog.write("retry transcription: meeting=\(meeting.id) engine=\(choice.rawValue)")
+
+        do {
+            let engine = try EngineFactory.make(choice, customBaseURL: settings.customSTTBaseURL)
+            let glossary = (try? store.glossary()) ?? Glossary()
+            let chunks = try await FinalPassRunner.run(
+                engine: engine,
+                audioDirectory: AppSettings.audioDirectory(for: meeting.id),
+                config: TranscriptionConfig(
+                    language: meeting.language.spoken,
+                    glossaryTerms: glossary.terms.map(\.term),
+                    model: choice == .whisperKit ? settings.whisperModel : meeting.transcriptionModel
+                ),
+                glossary: glossary
+            )
+
+            try store.replaceTranscript(
+                meetingID: meeting.id,
+                with: chunks.map { TranscriptRecord(meetingID: meeting.id, chunk: $0) }
+            )
+            updated.transcriptionError = nil
+            updated.transcriptionEngineID = engine.id
+            try? store.save(updated)
+            reload()
+            DiagnosticLog.write("retry transcription: \(chunks.count) chunks from \(engine.id)")
+
+            jobs[meeting.id] = nil
+            // The existing write-up describes a transcript that no longer
+            // exists. Leaving it in place would quietly present a summary of
+            // text the user can no longer find anywhere in the app.
+            await enhance(updated, notes: updated.notes, transcript: chunks)
+        } catch {
+            jobs[meeting.id] = nil
+            updated.transcriptionError = error.localizedDescription
+            try? store.save(updated)
+            reload()
+            DiagnosticLog.write("retry transcription failed: \(error)", category: "error")
+        }
+    }
+
+    /// Generate the write-up again from the stored transcript and notes.
+    func retryWriteUp(_ meeting: Meeting) async {
+        guard jobs[meeting.id] == nil else { return }
+        DiagnosticLog.write("retry write-up: meeting=\(meeting.id)")
+        let transcript = ((try? store.transcript(for: meeting.id)) ?? []).map(\.chunk)
+        await enhance(meeting, notes: meeting.notes, transcript: transcript)
     }
 
     // MARK: - Helpers

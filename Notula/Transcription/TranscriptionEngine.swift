@@ -107,9 +107,7 @@ protocol TranscriptionEngine: Sendable {
         segments: AsyncStream<SpeechSegment>,
         config: TranscriptionConfig
     ) -> AsyncThrowingStream<TranscriptChunk, Error>
-}
 
-extension TranscriptionEngine {
     /// Whether this engine can re-transcribe the finished recording in one pass.
     ///
     /// Segment-by-segment transcription is what makes a live transcript possible,
@@ -121,9 +119,25 @@ extension TranscriptionEngine {
     /// So engines that can do both are used both ways — live for responsiveness,
     /// then once more over the complete audio to produce the transcript that is
     /// actually kept and summarised.
-    var supportsFinalPass: Bool { false }
+    ///
+    /// **This and `finalPass` must stay declared here, not only in the extension
+    /// below.** Engines are held as `any TranscriptionEngine`, and a member that
+    /// exists only in a protocol extension is dispatched statically: every call
+    /// through the existential took the default `false`, so the whole final pass
+    /// silently never ran, whatever the settings said. Making them requirements
+    /// is what restores dynamic dispatch to the engine's own implementation.
+    var supportsFinalPass: Bool { get }
 
     /// Re-transcribe complete recordings. Returns an empty array if unsupported.
+    func finalPass(
+        audioFiles: [(source: AudioSource, url: URL)],
+        config: TranscriptionConfig
+    ) async throws -> [TranscriptChunk]
+}
+
+extension TranscriptionEngine {
+    var supportsFinalPass: Bool { false }
+
     func finalPass(
         audioFiles: [(source: AudioSource, url: URL)],
         config: TranscriptionConfig

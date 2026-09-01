@@ -137,4 +137,16 @@ extension AppSettings {
     var availableFinalPassEngines: [EngineChoice] {
         EngineChoice.allCases.filter(\.supportsFinalPass)
     }
+
+    /// The engine a retry should reach for first.
+    ///
+    /// The configured final-pass engine when there is one, then the live engine
+    /// if it can work from a file, and WhisperKit as the last resort — it needs
+    /// no key and no network, which is exactly what a retry after a failed
+    /// cloud call usually wants.
+    var retranscriptionEngine: EngineChoice {
+        if finalPassEnabled, finalPassEngine.supportsFinalPass { return finalPassEngine }
+        if liveEngine.supportsFinalPass { return liveEngine }
+        return .whisperKit
+    }
 }

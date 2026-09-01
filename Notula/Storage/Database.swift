@@ -113,6 +113,23 @@ final class MeetingStore: Sendable {
             }
         }
 
+        // Retry state. Recorded on the meeting so a failed transcription or
+        // write-up is still visible — and still actionable — after a relaunch.
+        //
+        // `.immediate` rather than the default: a deferred migration disables
+        // foreign keys and then audits the *entire* database on the way out.
+        // A real database here already held transcript rows whose meeting was
+        // gone, so that audit turned an added column into a fatal error on
+        // launch — losing access to every meeting over two nullable columns.
+        // Adding a column cannot create a violation, so there is nothing here
+        // worth checking the whole file for.
+        migrator.registerMigration("v2-retry", foreignKeyChecks: .immediate) { db in
+            try db.alter(table: "meeting") { t in
+                t.add(column: "transcriptionError", .text)
+                t.add(column: "writeUpError", .text)
+            }
+        }
+
         return migrator
     }
 }

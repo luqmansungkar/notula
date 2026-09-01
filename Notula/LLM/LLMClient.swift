@@ -50,7 +50,9 @@ enum LLMError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case let .http(code, body):
-            "The model endpoint returned HTTP \(code): \(body)"
+            body.isEmpty
+                ? "The model endpoint returned HTTP \(code)."
+                : "The model endpoint returned HTTP \(code): \(body)"
         case .malformedResponse:
             "The model endpoint returned a response this app could not parse."
         case let .missingAPIKey(account):
@@ -89,7 +91,7 @@ actor LLMClient {
                         stream: true
                     )
                     let (bytes, response) = try await session.bytes(for: request)
-                    try Self.validate(response, bytes: bytes)
+                    try await Self.validate(response, bytes: bytes)
 
                     for try await line in bytes.lines {
                         guard line.hasPrefix("data:") else { continue }
@@ -160,10 +162,19 @@ actor LLMClient {
         return request
     }
 
-    private static func validate(_ response: URLResponse, bytes: URLSession.AsyncBytes) throws {
+    private static func validate(_ response: URLResponse, bytes: URLSession.AsyncBytes) async throws {
         guard let http = response as? HTTPURLResponse else { throw LLMError.malformedResponse }
         guard (200..<300).contains(http.statusCode) else {
-            throw LLMError.http(http.statusCode, "")
+            // Read the body before giving up. A rejected request says why —
+            // "insufficient credits", "model not found", "rate limited" — and a
+            // bare status code leaves the user with a retry button and no idea
+            // whether pressing it can possibly work.
+            var detail = ""
+            if let body = try? await bytes.reduce(into: Data(), { $0.append($1) }) {
+                detail = String(decoding: body.prefix(500), as: UTF8.self)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            throw LLMError.http(http.statusCode, detail)
         }
     }
 
