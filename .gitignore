@@ -12,3 +12,6 @@ build.log
 testdata/
 build/*.dmg
 Local.xcconfig
+
+# Coverage artifact from a test run.
+default.profraw
