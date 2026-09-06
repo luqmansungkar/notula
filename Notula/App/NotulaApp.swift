@@ -89,7 +89,7 @@ struct NotulaApp: App {
         .menuBarExtraStyle(.menu)
 
         Settings {
-            SettingsView()
+            SettingsView(recorder: recorder)
         }
     }
 }

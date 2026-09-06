@@ -181,6 +181,18 @@ extension MeetingStore {
         try queue.read { db in try NoteTemplate.order(Column("name")).fetchAll(db) }
     }
 
+    func save(_ template: NoteTemplate) throws {
+        try queue.write { db in try template.save(db) }
+    }
+
+    /// Meetings written up with this template keep their `templateID`, which
+    /// now points at nothing — deliberately. It is a record of what produced
+    /// the existing write-up, and the write-up itself is unaffected; the next
+    /// one falls back to the default template.
+    func delete(_ template: NoteTemplate) throws {
+        _ = try queue.write { db in try template.delete(db) }
+    }
+
     // MARK: Search
 
     /// Full-text search across every meeting's transcript.

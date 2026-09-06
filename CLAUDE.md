@@ -109,6 +109,7 @@ Breaking any of these loses user speech, which is the one unrecoverable failure.
 | `Notula/LLM/` | Chat completions, live context buffer, meeting chat, enhancer |
 | `Notula/Storage/` | GRDB schema, records, settings, Keychain, Markdown export |
 | `Notula/Indonesian/` | Language profile, glossary, templates |
+| `Notula/UI/TemplateSettings.swift` | Add, edit and delete write-up templates |
 | `tools/make-icon.swift` | Generates the app icon; re-run + `iconutil` to change it |
 
 ## Conventions
@@ -131,11 +132,16 @@ Breaking any of these loses user speech, which is the one unrecoverable failure.
   to keep up too — `MarkdownBlock` tracks list depth because sub-points are
   where the numbers and dates go, and it used to trim the indent away before
   testing for a bullet, flattening every one of them.
+- A meeting's template is **switchable after the fact**, from the chip above the
+  write-up: picking one stores it on the meeting and regenerates immediately.
+  Templates themselves are editable in Settings › Templates, so a template is
+  the one place a user can change what the model is asked to do.
 - Built-in template text is **app code, not user data**: `syncBuiltInTemplates`
   writes the shipped wording back over rows still marked `isBuiltIn` on every
   launch, because seeding once meant prompt improvements never reached an
-  existing database. If template editing is ever added to the UI, the first edit
-  must clear `isBuiltIn`.
+  existing database. The editor in Settings clears `isBuiltIn` on the first
+  edit, which is the only thing that stops the sync overwriting the user's own
+  wording on the next launch.
 - Tests exist mostly where a mistake is silent — VAD boundaries, catch-up window
   arithmetic, hallucination filtering, Markdown parsing. Several came from real
   recordings doing something no unit test would have guessed. If you fix a bug

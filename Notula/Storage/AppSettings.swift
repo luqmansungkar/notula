@@ -46,6 +46,17 @@ final class AppSettings {
         didSet { storeCodable(language, "language") }
     }
 
+    // MARK: Write-up
+
+    /// Which template a new meeting is written up with.
+    ///
+    /// Stored rather than always resolved from the built-in list, because the
+    /// point of user templates is that one of them can become the normal one.
+    /// `nil` means the shipped default — see `RecordingCoordinator`.
+    var defaultTemplateID: UUID? {
+        didSet { defaults.set(defaultTemplateID?.uuidString, forKey: "defaultTemplateID") }
+    }
+
     // MARK: Models
 
     /// Used for the end-of-meeting write-up, where quality matters more than speed.
@@ -72,6 +83,7 @@ final class AppSettings {
         whisperModel = defaults.string(forKey: "whisperModel") ?? WhisperModels.default
         customSTTBaseURL = defaults.string(forKey: "customSTTBaseURL") ?? "https://api.openai.com/v1"
         language = Self.loadCodable(LanguageProfile.self, "language", defaults) ?? .default
+        defaultTemplateID = defaults.string(forKey: "defaultTemplateID").flatMap(UUID.init(uuidString:))
         enhancementEndpoint = Self.loadCodable(LLMEndpoint.self, "enhancementEndpoint", defaults) ?? .openRouter
         liveEndpoint = Self.loadCodable(LLMEndpoint.self, "liveEndpoint", defaults) ?? .openRouter
     }

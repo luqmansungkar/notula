@@ -22,6 +22,11 @@ final class RecordingCoordinator {
     /// one global "is enhancing" flag would light up the wrong row.
     private(set) var jobs: [Meeting.ID: Job] = [:]
 
+    /// The write-up templates, cached here rather than read from SQLite inside
+    /// `body`. The picker and the editor are in different windows, so this is
+    /// also what keeps them in step: the editor calls `reloadTemplates`.
+    private(set) var templates: [NoteTemplate] = []
+
     enum Job: String, Sendable {
         case transcribing
         case writingUp
@@ -51,6 +56,7 @@ final class RecordingCoordinator {
         self.store = store
         try? store.syncBuiltInTemplates()
         reload()
+        reloadTemplates()
         prewarmLocalEngine()
     }
 
@@ -149,6 +155,7 @@ final class RecordingCoordinator {
             transcriptionEngineID: engine.id,
             transcriptionModel: settings.liveEngine == .whisperKit ? settings.whisperModel : nil
         )
+        meeting.templateID = Self.template(for: settings.defaultTemplateID, in: store).id
         meeting.audioDirectoryName = meeting.id.uuidString
 
         let glossary = (try? store.glossary()) ?? Glossary()
@@ -299,14 +306,7 @@ final class RecordingCoordinator {
         }
 
         let settings = AppSettings.shared
-        let templates = (try? store.templates()) ?? NoteTemplate.builtIns
-        // Falling back to `templates.first` picked whichever name sorted first
-        // — "1:1" — so an Indonesian meeting was written up with an English 1:1
-        // structure. In an Indonesian-first app the default has to be the
-        // Indonesian one.
-        let template = templates.first { $0.id == meeting.templateID }
-            ?? templates.first { $0.name == NoteTemplate.notulenRapat.name }
-            ?? NoteTemplate.notulenRapat
+        let template = Self.template(for: meeting.templateID, in: store)
 
         jobs[meeting.id] = .writingUp
         defer { jobs[meeting.id] = nil }
@@ -441,6 +441,62 @@ final class RecordingCoordinator {
         DiagnosticLog.write("retry write-up: meeting=\(meeting.id)")
         let transcript = ((try? store.transcript(for: meeting.id)) ?? []).map(\.chunk)
         await enhance(meeting, notes: meeting.notes, transcript: transcript)
+    }
+
+    /// Write the meeting up again with a different template.
+    ///
+    /// The choice is stored on the meeting, not just used for this run: the
+    /// write-up on screen and the template named above it have to agree after a
+    /// relaunch, and a later retry should repeat what the user last chose
+    /// rather than reverting to the default.
+    func rewrite(_ meeting: Meeting, using template: NoteTemplate) async {
+        guard jobs[meeting.id] == nil else { return }
+        DiagnosticLog.write("rewrite: meeting=\(meeting.id) template=\(template.name)")
+
+        var updated = meeting
+        updated.templateID = template.id
+        try? store.save(updated)
+        reload()
+
+        let transcript = ((try? store.transcript(for: meeting.id)) ?? []).map(\.chunk)
+        await enhance(updated, notes: updated.notes, transcript: transcript)
+    }
+
+    /// Resolve a stored template id to the template to actually use.
+    ///
+    /// Falling back to `templates.first` picked whichever name sorted first —
+    /// "1:1" — so an Indonesian meeting was written up with an English 1:1
+    /// structure. In an Indonesian-first app the default has to be the
+    /// Indonesian one. A user-chosen default takes precedence over both, and
+    /// an id pointing at a deleted template lands on the same fallback.
+    static func template(for id: UUID?, in templates: [NoteTemplate]) -> NoteTemplate {
+        templates.first { $0.id == id }
+            ?? templates.first { $0.id == AppSettings.shared.defaultTemplateID }
+            ?? templates.first { $0.name == NoteTemplate.notulenRapat.name }
+            ?? NoteTemplate.notulenRapat
+    }
+
+    static func template(for id: UUID?, in store: MeetingStore) -> NoteTemplate {
+        template(for: id, in: (try? store.templates()) ?? NoteTemplate.builtIns)
+    }
+
+    func reloadTemplates() {
+        templates = (try? store.templates()) ?? NoteTemplate.builtIns
+    }
+
+    func save(_ template: NoteTemplate) {
+        try? store.save(template)
+        reloadTemplates()
+    }
+
+    /// Deleting the default falls back to the shipped one rather than leaving
+    /// the setting pointing at nothing.
+    func delete(_ template: NoteTemplate) {
+        try? store.delete(template)
+        if AppSettings.shared.defaultTemplateID == template.id {
+            AppSettings.shared.defaultTemplateID = nil
+        }
+        reloadTemplates()
     }
 
     // MARK: - Helpers

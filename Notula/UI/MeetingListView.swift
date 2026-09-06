@@ -244,6 +244,7 @@ struct FinishedMeetingView: View {
                 .labelsHidden()
                 .frame(maxWidth: 300)
                 Spacer()
+                if tab == .notes { templateMenu }
             }
             .padding(.horizontal, 20)
             .padding(.bottom, 10)
@@ -381,6 +382,59 @@ struct FinishedMeetingView: View {
 
             TranscriptView(chunks: transcript, autoScroll: false)
         }
+    }
+
+    // MARK: - Template
+
+    /// Switches the write-up to a different template, and re-runs it.
+    ///
+    /// Sits beside the notes rather than in the toolbar because it names what
+    /// you are looking at: the same meeting written up as a standup, as client
+    /// notes, or as formal minutes is a different document, and which one is on
+    /// screen should not be a mystery. Picking one regenerates immediately —
+    /// there is no separate "apply", because choosing a template you do not
+    /// want to see the result of is not a thing anyone does.
+    private var templateMenu: some View {
+        Menu {
+            Button("Write Up Again", systemImage: "arrow.clockwise") {
+                Task { await recorder.retryWriteUp(meeting) }
+            }
+
+            Section("Templates") {
+                ForEach(templates) { candidate in
+                    Button {
+                        Task { await recorder.rewrite(meeting, using: candidate) }
+                    } label: {
+                        // A checkmark rather than a disabled row: re-picking the
+                        // template you are already on is a legitimate way to ask
+                        // for another go at the same write-up.
+                        let title = "\(candidate.icon.map { $0 + "  " } ?? "")\(candidate.name)"
+                        if candidate.id == currentTemplate.id {
+                            Label(title, systemImage: "checkmark")
+                        } else {
+                            Text(title)
+                        }
+                    }
+                }
+            }
+
+            Divider()
+            SettingsLink { Text("Edit Templates…") }
+        } label: {
+            // The template's own emoji is the icon; a sparkles glyph next to it
+            // would be two icons saying nothing about which template this is.
+            Text("\(currentTemplate.icon.map { $0 + " " } ?? "")\(currentTemplate.name)")
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .disabled(job != nil)
+        .help("Write this meeting up with a different template")
+    }
+
+    private var templates: [NoteTemplate] { recorder.templates }
+
+    private var currentTemplate: NoteTemplate {
+        RecordingCoordinator.template(for: meeting.templateID, in: templates)
     }
 
     // MARK: - Retry

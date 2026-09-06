@@ -1,6 +1,8 @@
 import SwiftUI
 
 struct SettingsView: View {
+    let recorder: RecordingCoordinator
+
     var body: some View {
         TabView {
             TranscriptionSettings()
@@ -9,10 +11,14 @@ struct SettingsView: View {
                 .tabItem { Label("Language", systemImage: "character.bubble") }
             ModelSettings()
                 .tabItem { Label("Models", systemImage: "brain") }
+            TemplateSettings(recorder: recorder)
+                .tabItem { Label("Templates", systemImage: "doc.text") }
             GlossarySettings()
                 .tabItem { Label("Glossary", systemImage: "textformat.abc") }
         }
-        .frame(width: 620, height: 460)
+        // Taller than the other panes strictly need, because the template
+        // editor holds a prompt: a four-line box makes editing one miserable.
+        .frame(width: 700, height: 560)
     }
 }
 
