@@ -35,25 +35,18 @@ struct MarkdownView: View {
             Text(inline(text))
                 .fixedSize(horizontal: false, vertical: true)
 
-        case let .bulleted(items):
+        case let .list(items):
+            // Sub-points carry the specifics — the number, the date, the
+            // caveat — so the indent is load-bearing, not decoration.
             VStack(alignment: .leading, spacing: 4) {
                 ForEach(Array(items.enumerated()), id: \.offset) { _, item in
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Text("•").foregroundStyle(.secondary)
-                        Text(inline(item)).fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-            }
-
-        case let .numbered(items):
-            VStack(alignment: .leading, spacing: 4) {
-                ForEach(Array(items.enumerated()), id: \.offset) { index, item in
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Text("\(index + 1).")
+                        Text(marker(for: item))
                             .foregroundStyle(.secondary)
                             .monospacedDigit()
-                        Text(inline(item)).fixedSize(horizontal: false, vertical: true)
+                        Text(inline(item.text)).fixedSize(horizontal: false, vertical: true)
                     }
+                    .padding(.leading, CGFloat(min(item.depth, 4)) * 18)
                 }
             }
 
@@ -101,6 +94,17 @@ struct MarkdownView: View {
         }
     }
 
+    /// Bullet glyphs change with depth so nesting survives being pasted
+    /// somewhere that drops the indentation.
+    private func marker(for item: MarkdownBlock.ListItem) -> String {
+        if let number = item.number { return "\(number)." }
+        switch item.depth {
+        case 0: return "•"
+        case 1: return "◦"
+        default: return "▪"
+        }
+    }
+
     private func headingFont(_ level: Int) -> Font {
         switch level {
         case 1: .title2.weight(.bold)
@@ -122,12 +126,20 @@ struct MarkdownView: View {
 enum MarkdownBlock {
     case heading(level: Int, text: String)
     case paragraph(String)
-    case bulleted([String])
-    case numbered([String])
+    case list([ListItem])
     case quote(String)
     case table(headers: [String], rows: [[String]])
     case code(String)
     case rule
+
+    /// One line of a list, flattened but carrying the nesting it came with.
+    struct ListItem: Equatable, Sendable {
+        /// 0 for a top-level point, 1 for a sub-point, and so on.
+        var depth: Int
+        var text: String
+        /// The ordinal to show, when the item was written as a numbered one.
+        var number: Int?
+    }
 
     static func parse(_ markdown: String) -> [MarkdownBlock] {
         var blocks: [MarkdownBlock] = []
@@ -214,29 +226,52 @@ enum MarkdownBlock {
                 continue
             }
 
-            if isBullet(trimmed) {
+            if listItem(line) != nil {
                 flushParagraph(&paragraph)
-                var items: [String] = []
-                while index < lines.count {
-                    let candidate = lines[index].trimmingCharacters(in: .whitespaces)
-                    guard isBullet(candidate) else { break }
-                    items.append(String(candidate.dropFirst(2)).trimmingCharacters(in: .whitespaces))
-                    index += 1
-                }
-                blocks.append(.bulleted(items))
-                continue
-            }
+                // Indent width is whatever the model felt like using — two
+                // spaces, four, a tab — and it is not always consistent within
+                // one list. So depth comes from the *order* of the indents
+                // seen rather than from dividing by an assumed unit.
+                var items: [ListItem] = []
+                var indents: [Int] = []
+                var counters: [Int] = []
 
-            if numberedPrefixLength(trimmed) != nil {
-                flushParagraph(&paragraph)
-                var items: [String] = []
                 while index < lines.count {
-                    let candidate = lines[index].trimmingCharacters(in: .whitespaces)
-                    guard let drop = numberedPrefixLength(candidate) else { break }
-                    items.append(String(candidate.dropFirst(drop)).trimmingCharacters(in: .whitespaces))
+                    // A blank line between points is a loose list, not the end
+                    // of one; models emit those constantly.
+                    if lines[index].trimmingCharacters(in: .whitespaces).isEmpty {
+                        var lookahead = index
+                        while lookahead < lines.count,
+                              lines[lookahead].trimmingCharacters(in: .whitespaces).isEmpty {
+                            lookahead += 1
+                        }
+                        guard lookahead < lines.count, listItem(lines[lookahead]) != nil else { break }
+                        index = lookahead
+                        continue
+                    }
+
+                    guard let parsed = listItem(lines[index]) else { break }
+
+                    while let last = indents.last, parsed.indent < last {
+                        indents.removeLast()
+                        counters.removeLast()
+                    }
+                    if indents.isEmpty || parsed.indent > indents[indents.count - 1] {
+                        indents.append(parsed.indent)
+                        counters.append(0)
+                    }
+
+                    let depth = indents.count - 1
+                    counters[depth] += 1
+                    items.append(ListItem(
+                        depth: depth,
+                        text: parsed.text,
+                        number: parsed.ordered ? counters[depth] : nil
+                    ))
                     index += 1
                 }
-                blocks.append(.numbered(items))
+
+                blocks.append(.list(items))
                 continue
             }
 
@@ -246,6 +281,32 @@ enum MarkdownBlock {
 
         flushParagraph(&paragraph)
         return blocks
+    }
+
+    /// Splits a raw (untrimmed) line into its indent, marker kind and text.
+    ///
+    /// The indent has to be measured before trimming, which is why this takes
+    /// the raw line: reading it off a trimmed one is how nesting gets lost.
+    static func listItem(_ line: String) -> (indent: Int, ordered: Bool, text: String)? {
+        var indent = 0
+        var start = line.startIndex
+        while start < line.endIndex {
+            switch line[start] {
+            case " ": indent += 1
+            case "\t": indent += 4
+            default:
+                let rest = String(line[start...])
+                if isBullet(rest) {
+                    return (indent, false, String(rest.dropFirst(2)).trimmingCharacters(in: .whitespaces))
+                }
+                if let drop = numberedPrefixLength(rest) {
+                    return (indent, true, String(rest.dropFirst(drop)).trimmingCharacters(in: .whitespaces))
+                }
+                return nil
+            }
+            start = line.index(after: start)
+        }
+        return nil
     }
 
     static func isBullet(_ line: String) -> Bool {

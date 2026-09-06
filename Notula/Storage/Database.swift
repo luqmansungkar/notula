@@ -130,6 +130,15 @@ final class MeetingStore: Sendable {
             }
         }
 
+        // Templates became editable, so they need an icon to be picked out of a
+        // menu — and, more importantly, the user can now write their own.
+        // `.immediate` for the same reason as above.
+        migrator.registerMigration("v3-template-icon", foreignKeyChecks: .immediate) { db in
+            try db.alter(table: "noteTemplate") { t in
+                t.add(column: "icon", .text)
+            }
+        }
+
         return migrator
     }
 }

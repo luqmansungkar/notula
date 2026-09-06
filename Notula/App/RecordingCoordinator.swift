@@ -49,7 +49,7 @@ final class RecordingCoordinator {
 
     init(store: MeetingStore = .shared) {
         self.store = store
-        try? store.seedBuiltInTemplatesIfNeeded()
+        try? store.syncBuiltInTemplates()
         reload()
         prewarmLocalEngine()
     }

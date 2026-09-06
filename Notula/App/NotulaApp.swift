@@ -29,6 +29,20 @@ enum NotulaMain {
             }
             FinalPassDiagnostic.run(directory: arguments[index + 1], engine: choice)
         }
+
+        if let index = arguments.firstIndex(of: "--write-up-test") {
+            // The meeting id is optional here, unlike the flags above: with no
+            // argument it takes the most recent meeting, which is what you want
+            // when checking a prompt change against what you just recorded.
+            let next = index + 1
+            let identifier = arguments.count > next && !arguments[next].hasPrefix("--")
+                ? arguments[next] : nil
+            var template: String?
+            if let flag = arguments.firstIndex(of: "--template"), arguments.count > flag + 1 {
+                template = arguments[flag + 1]
+            }
+            WriteUpDiagnostic.run(meetingPrefix: identifier, templateName: template)
+        }
         NotulaApp.main()
     }
 }

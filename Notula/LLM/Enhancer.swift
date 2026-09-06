@@ -68,6 +68,24 @@ struct Enhancer: Sendable {
             - Output GitHub-flavoured Markdown. No preamble, no "here is your \
               summary" — start directly with the content.
 
+            How it should read — point by point, never narrative:
+            - Bullets, not prose. No paragraphs anywhere, including under a \
+              heading and at the end. A wall of text is what the reader was \
+              trying to avoid by not reading the transcript.
+            - One fact per bullet, written as a fragment rather than a full \
+              sentence. Drop the scaffolding — "the team discussed that", "it \
+              was mentioned that" — and keep what was actually said.
+            - Lead a bullet with whoever or whatever it is about when the \
+              meeting attributes it, as "Name: fact". Separate closely related \
+              clauses in one bullet with a semicolon.
+            - Put supporting specifics — numbers, dates, versions, caveats, \
+              per-item breakdowns — in indented sub-bullets under the point \
+              they belong to, rather than lengthening the parent bullet.
+            - Copy numbers, versions, dates, product names and people's names \
+              exactly as they were said. These are the parts a reader comes \
+              back for.
+            - Skip any section with nothing in it. An empty heading is noise.
+
             \(language.outputInstruction(spokenFallback: language.spoken))
             """
     }

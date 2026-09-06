@@ -138,12 +138,42 @@ extension MeetingStore {
 
     // MARK: Templates
 
-    /// Install the shipped templates once, so the user can edit or delete them
-    /// without them reappearing on next launch.
-    func seedBuiltInTemplatesIfNeeded() throws {
+    /// Install the shipped templates on first run, then keep the ones the user
+    /// still has in step with the app.
+    ///
+    /// Prompt wording is app code, not user data: when a release changes how the
+    /// built-in write-up reads, an existing database has to get that too, or the
+    /// improvement only ever reaches people who install fresh. Seeding once and
+    /// never looking again left every existing install on the wording it was
+    /// first created with.
+    ///
+    /// So the shipped text is written back over rows still marked `isBuiltIn`,
+    /// matched by name. Templates the user deleted are not resurrected, and
+    /// anything they wrote themselves is untouched. If template editing is ever
+    /// added to the UI, the first edit must clear `isBuiltIn` — that flag is the
+    /// only thing standing between this and overwriting the user's own wording.
+    func syncBuiltInTemplates() throws {
         try queue.write { db in
-            guard try NoteTemplate.fetchCount(db) == 0 else { return }
-            for template in NoteTemplate.builtIns { try template.insert(db) }
+            guard try NoteTemplate.fetchCount(db) > 0 else {
+                for template in NoteTemplate.builtIns { try template.insert(db) }
+                return
+            }
+            for template in NoteTemplate.builtIns {
+                try db.execute(
+                    sql: """
+                        UPDATE noteTemplate
+                           SET summary = ?, instructions = ?, preferredOutput = ?, icon = ?
+                         WHERE name = ? AND isBuiltIn = 1
+                        """,
+                    arguments: [
+                        template.summary,
+                        template.instructions,
+                        template.preferredOutput?.rawValue,
+                        template.icon,
+                        template.name,
+                    ]
+                )
+            }
         }
     }
 

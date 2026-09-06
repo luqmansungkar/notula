@@ -40,10 +40,17 @@ Launch via LaunchServices (`open -a Notula.app --args …`), never the binary pa
 --capture-test 20                        # record both streams, report levels
 --transcribe-test file.wav --language id # compare engines on one file
 --final-pass-test <audio-dir> --engine elevenLabs   # re-transcribe a saved meeting
+--write-up-test [<meeting-id-prefix>] [--template "General Meeting"]
 ```
 
 `--final-pass-test` runs exactly what the retry button runs, over the WAVs in
 `~/Library/Application Support/Notula/Audio/<meeting-id>/`.
+
+`--write-up-test` re-runs the enhancement prompt over a saved meeting's stored
+transcript and prints the Markdown plus a count of headings, points, nested
+points and paragraphs. Nothing is written back. With no id it takes the most
+recent meeting. Use it for any change to prompts or templates: those compile,
+pass every test, and are only visibly wrong after the next real meeting.
 
 ## Traps that waste hours
 
@@ -117,6 +124,18 @@ Breaking any of these loses user speech, which is the one unrecoverable failure.
   written to `Meeting.transcriptionError` / `writeUpError` rather than shown in
   an alert, because an alert dismissed on the way past takes the only
   explanation with it.
+- Write-ups are **point by point, not narrative** — headings named after the
+  meeting's own topics, one fact per bullet, specifics in sub-bullets. That
+  shape lives in two places that have to agree: the shared style rules in
+  `Enhancer.systemPrompt`, and each template's `instructions`. The renderer has
+  to keep up too — `MarkdownBlock` tracks list depth because sub-points are
+  where the numbers and dates go, and it used to trim the indent away before
+  testing for a bullet, flattening every one of them.
+- Built-in template text is **app code, not user data**: `syncBuiltInTemplates`
+  writes the shipped wording back over rows still marked `isBuiltIn` on every
+  launch, because seeding once meant prompt improvements never reached an
+  existing database. If template editing is ever added to the UI, the first edit
+  must clear `isBuiltIn`.
 - Tests exist mostly where a mistake is silent — VAD boundaries, catch-up window
   arithmetic, hallucination filtering, Markdown parsing. Several came from real
   recordings doing something no unit test would have guessed. If you fix a bug
