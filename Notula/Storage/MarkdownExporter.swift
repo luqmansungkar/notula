@@ -76,6 +76,16 @@ struct MarkdownExporter: Sendable {
         }
     }
 
+    // MARK: - Sections
+
+    // The headings `body` writes and `writeUp(fromExported:)` reads back. They
+    // are constants because the round trip is only exact while the two agree:
+    // reword one in place and the reader stops finding the boundary, silently
+    // treating the rest of the file as part of the write-up.
+    static let originalNotesHeading = "## Catatan asli / Original notes"
+    static let questionsHeading = "## Tanya jawab / Questions asked"
+    static let transcriptHeading = "## Transkrip / Transcript"
+
     // MARK: - Content
 
     static func body(_ meeting: Meeting, transcript: [TranscriptChunk], chat: [ChatMessage]) -> String {
@@ -90,12 +100,12 @@ struct MarkdownExporter: Sendable {
         if !notes.isEmpty {
             // Kept verbatim and clearly separated: these are the user's own
             // words, and the write-up above is a model's interpretation of them.
-            out += "\n## Catatan asli / Original notes\n\n\(notes)\n"
+            out += "\n\(originalNotesHeading)\n\n\(notes)\n"
         }
 
         let questions = chat.filter { $0.kind != .question || !$0.text.isEmpty }
         if !questions.isEmpty {
-            out += "\n## Tanya jawab / Questions asked\n\n"
+            out += "\n\(questionsHeading)\n\n"
             for message in chat {
                 switch message.kind {
                 case .question: out += "**Q:** \(message.text)\n\n"
@@ -106,13 +116,50 @@ struct MarkdownExporter: Sendable {
         }
 
         if !transcript.isEmpty {
-            out += "\n## Transkrip / Transcript\n\n"
+            out += "\n\(transcriptHeading)\n\n"
             for chunk in transcript {
                 let who = chunk.speaker ?? (chunk.source == .me ? "Me" : "Them")
                 out += "**[\(LiveContextBuffer.timestamp(chunk.startTime))] \(who):** \(chunk.text)\n\n"
             }
         }
         return out
+    }
+
+    // MARK: - Reading back
+
+    /// The write-up section of a file this exporter wrote, if it has one.
+    ///
+    /// The inverse of the write-up part of `body`, and the whole of how an edit
+    /// made outside the app gets back in. It deliberately reads only that one
+    /// section: the transcript and the original notes are records of what
+    /// happened and are not the user's to revise, and the front matter is
+    /// derived from columns that have their own editors.
+    ///
+    /// Returns nil when the text is not a file this exporter produced. An empty
+    /// string means the file is one of ours and has no write-up in it, which is
+    /// a different thing from not being able to read it at all.
+    static func writeUp(fromExported markdown: String) -> String? {
+        let lines = markdown.components(separatedBy: "\n")
+
+        // Skip the front matter before looking for the title, so a `#` that
+        // happens to sit in a YAML value cannot be mistaken for the heading.
+        var index = 0
+        if lines.first == "---" {
+            guard let close = lines.dropFirst().firstIndex(of: "---") else { return nil }
+            index = close + 1
+        }
+
+        guard let titleIndex = lines[index...].firstIndex(where: { $0.hasPrefix("# ") }) else {
+            return nil
+        }
+
+        let boundaries: Set<String> = [originalNotesHeading, questionsHeading, transcriptHeading]
+        let rest = lines[(titleIndex + 1)...]
+        let end = rest.firstIndex(where: { boundaries.contains($0) }) ?? lines.endIndex
+
+        return rest[..<end]
+            .joined(separator: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     static func frontMatter(_ meeting: Meeting) -> String {

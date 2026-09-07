@@ -139,6 +139,14 @@ final class MeetingStore: Sendable {
             }
         }
 
+        // The write-up became editable by hand, which needs recording so that
+        // regenerating can ask before discarding it. `.immediate` again.
+        migrator.registerMigration("v4-write-up-edited", foreignKeyChecks: .immediate) { db in
+            try db.alter(table: "meeting") { t in
+                t.add(column: "writeUpEditedAt", .datetime)
+            }
+        }
+
         return migrator
     }
 }

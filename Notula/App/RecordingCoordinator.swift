@@ -57,6 +57,7 @@ final class RecordingCoordinator {
         try? store.syncBuiltInTemplates()
         reload()
         reloadTemplates()
+        adoptMarkdownEdits()
         prewarmLocalEngine()
     }
 
@@ -99,6 +100,66 @@ final class RecordingCoordinator {
         MarkdownExporter.remove(meeting)
         try? store.delete(meeting)
         reload()
+    }
+
+    /// Save a write-up the user edited by hand.
+    ///
+    /// Goes through the same export as everything else, so the Markdown file
+    /// matches the moment the edit is committed rather than at the next
+    /// rename or regeneration.
+    func updateWriteUp(_ meeting: Meeting, to markdown: String) {
+        let trimmed = markdown.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed != (meeting.enhancedNotes ?? "") else { return }
+
+        var updated = meeting
+        updated.enhancedNotes = trimmed.isEmpty ? nil : trimmed
+        updated.writeUpEditedAt = Date()
+        // Whatever the model failed to finish, this is now the user's text.
+        // Leaving the failure notice above their own writing would be reporting
+        // a problem they have already solved.
+        updated.writeUpError = nil
+        try? store.save(updated)
+        exportMarkdown(updated)
+        reload()
+        DiagnosticLog.write("write-up edited by hand: meeting=\(meeting.id)")
+    }
+
+    /// Adopt a write-up that was edited in the Markdown file.
+    ///
+    /// The app is the only other writer of these files and always writes the
+    /// database's value into them, so a file whose write-up differs from the
+    /// database can only have been changed by hand. That comparison is the
+    /// entire conflict resolution — there is no timestamp to trust and nothing
+    /// to merge, because the two can never legitimately differ.
+    ///
+    /// Only the write-up is read back. The transcript and the original notes
+    /// are the record of what was actually said and typed, and editing those in
+    /// a file should not quietly rewrite history.
+    @discardableResult
+    func adoptMarkdownEdit(to meeting: Meeting) -> Bool {
+        let url = MarkdownExporter.notesDirectory
+            .appending(path: MarkdownExporter.filename(for: meeting))
+        guard let text = try? String(contentsOf: url, encoding: .utf8),
+              let incoming = MarkdownExporter.writeUp(fromExported: text)
+        else { return false }
+
+        let current = (meeting.enhancedNotes ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard incoming != current else { return false }
+
+        var updated = meeting
+        updated.enhancedNotes = incoming.isEmpty ? nil : incoming
+        updated.writeUpEditedAt = Date()
+        updated.writeUpError = nil
+        try? store.save(updated)
+        // Deliberately no re-export: the file is already the source of this.
+        DiagnosticLog.write("adopted Markdown edit: meeting=\(meeting.id)")
+        return true
+    }
+
+    /// Pick up any edit made to the Markdown files while the app was away.
+    func adoptMarkdownEdits() {
+        let changed = meetings.reduce(false) { adoptMarkdownEdit(to: $1) || $0 }
+        if changed { reload() }
     }
 
     /// Keep the Markdown mirror in step with the database.
@@ -390,6 +451,10 @@ final class RecordingCoordinator {
             updated.enhancedNotes = meeting.enhancedNotes
         } else {
             updated.enhancedNotes = accumulated.isEmpty ? nil : accumulated
+            // This is the model's text now, so it is disposable again. Leaving
+            // the mark set would make every later regeneration ask to confirm
+            // discarding writing the user never did.
+            updated.writeUpEditedAt = nil
         }
         updated.writeUpError = failure?.localizedDescription
         try? store.save(updated)

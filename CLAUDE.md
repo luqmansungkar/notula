@@ -92,6 +92,11 @@ Each of these fails *silently* or looks like something else entirely.
   is over when capture stops; everything after it is a `jobs[meeting.id]` entry
   on an ordinary finished meeting.
 
+- **`scenePhase` does not track app activation on macOS.** It follows window
+  visibility, and stays `.active` across switching to another app and back, so
+  a `.onChange(of: scenePhase)` meant to notice edits made elsewhere never
+  fired. `NSApplication.didBecomeActiveNotification` is the one that does.
+
 - **`Logger` output never reaches `log show`** — it stays in an in-memory ring
   buffer. Use `DiagnosticLog.write`, which appends to
   `~/Library/Application Support/Notula/notula.log`.
@@ -152,6 +157,24 @@ Breaking any of these loses user speech, which is the one unrecoverable failure.
   existing database. The editor in Settings clears `isBuiltIn` on the first
   edit, which is the only thing that stops the sync overwriting the user's own
   wording on the next launch.
+- The write-up is **editable, and the Markdown mirror is two-way**. Editing it
+  in the app writes `enhancedNotes` and re-exports immediately; editing the
+  file instead is adopted back on launch and whenever the app is activated.
+  The conflict rule is that there is no conflict to resolve: the app is the
+  only other writer of those files and always writes the database's value into
+  them, so a file whose write-up differs *must* have been edited by hand. That
+  makes `MarkdownExporter.writeUp(fromExported:)` load-bearing — if it ever
+  parses back something other than what `body` wrote, the difference reads as
+  a user edit and the parser's mistake is written into the database on every
+  launch. The section headings are shared constants for that reason, and the
+  round trip is covered by `MarkdownWriteUpParsingTests`. Only the write-up is
+  read back; the transcript and the original notes are the record of what was
+  said and typed, not a draft.
+- A hand-edited write-up sets `writeUpEditedAt`, and every path that would
+  regenerate over it asks first. A model's write-up is disposable — the
+  transcript that produced it is still there — but the user's is not
+  reproducible from anything.
+
 - Tests exist mostly where a mistake is silent — VAD boundaries, catch-up window
   arithmetic, hallucination filtering, Markdown parsing. Several came from real
   recordings doing something no unit test would have guessed. If you fix a bug

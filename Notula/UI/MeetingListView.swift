@@ -1,9 +1,11 @@
+import Combine
 import SwiftUI
 
 struct MeetingListView: View {
     let recorder: RecordingCoordinator
     @State private var selection: Meeting.ID?
     @State private var search = ""
+    @State private var pendingRewrite: Meeting?
 
     var body: some View {
         NavigationSplitView {
@@ -19,7 +21,15 @@ struct MeetingListView: View {
                             .tag(meeting.id)
                             .contextMenu {
                                 Button("Write Up Again") {
-                                    Task { await recorder.retryWriteUp(meeting) }
+                                    // Same guard as the detail pane: this menu
+                                    // is one click from the row and would
+                                    // otherwise discard a hand-edited write-up
+                                    // with no warning at all.
+                                    if meeting.writeUpEditedAt == nil {
+                                        Task { await recorder.retryWriteUp(meeting) }
+                                    } else {
+                                        pendingRewrite = meeting
+                                    }
                                 }
                                 .disabled(recorder.job(for: meeting.id) != nil)
 
@@ -53,6 +63,36 @@ struct MeetingListView: View {
             detail
         }
         .onAppear { recorder.reload() }
+        // Coming back from another app is exactly when the Markdown files may
+        // have been edited elsewhere — in Obsidian, in an editor, in whatever
+        // the user actually writes in. `scenePhase` is no use for this on
+        // macOS: it tracks window visibility, and stays `.active` throughout
+        // switching to another app and back, so the edit was never noticed.
+        .onReceive(NotificationCenter.default.publisher(
+            for: NSApplication.didBecomeActiveNotification)
+        ) { _ in
+            recorder.adoptMarkdownEdits()
+        }
+        .confirmationDialog(
+            "Replace your edited write-up?",
+            isPresented: Binding(
+                get: { pendingRewrite != nil },
+                set: { if !$0 { pendingRewrite = nil } }
+            ),
+            presenting: pendingRewrite
+        ) { target in
+            Button("Replace", role: .destructive) {
+                Task { await recorder.retryWriteUp(target) }
+                pendingRewrite = nil
+            }
+            Button("Cancel", role: .cancel) { pendingRewrite = nil }
+        } message: { _ in
+            Text("""
+                You edited this write-up yourself. Writing it up again replaces \
+                it with a new one from the transcript, and your version is not \
+                recoverable.
+                """)
+        }
         .alert(
             "Could not start recording",
             isPresented: .constant(recorder.startupError != nil),
@@ -178,6 +218,33 @@ struct FinishedMeetingView: View {
     @State private var transcript: [TranscriptChunk] = []
     @State private var titleDraft = ""
     @FocusState private var titleFocused: Bool
+    @State private var draft: WriteUpDraft?
+    @State private var pendingRegeneration: Regeneration?
+
+    /// An in-progress edit of the write-up.
+    ///
+    /// Carries the meeting it belongs to because this view is reused when the
+    /// selection changes rather than rebuilt: without the id, switching
+    /// meetings mid-edit would commit one meeting's text onto another.
+    struct WriteUpDraft: Equatable {
+        var meetingID: Meeting.ID
+        var text: String
+        var original: String
+        var isChanged: Bool { text != original }
+    }
+
+    /// A regeneration waiting on the user, because it would overwrite writing
+    /// they did themselves.
+    enum Regeneration: Equatable, Identifiable {
+        case again
+        case template(NoteTemplate)
+        var id: String {
+            switch self {
+            case .again: "again"
+            case .template(let t): t.id.uuidString
+            }
+        }
+    }
 
     enum Tab: String, CaseIterable, Identifiable {
         case notes = "Notes"
@@ -243,8 +310,21 @@ struct FinishedMeetingView: View {
                 .pickerStyle(.segmented)
                 .labelsHidden()
                 .frame(maxWidth: 300)
+                .onChange(of: tab) { _, _ in commitDraft() }
                 Spacer()
-                if tab == .notes { templateMenu }
+                if tab == .notes {
+                    if isEditing {
+                        Button("Done") { commitDraft() }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                    } else if meeting.enhancedNotes != nil {
+                        Button("Edit", systemImage: "pencil") { beginEditing() }
+                            .controlSize(.small)
+                            .disabled(job != nil)
+                            .help("Edit the write-up as Markdown")
+                    }
+                    templateMenu
+                }
             }
             .padding(.horizontal, 20)
             .padding(.bottom, 10)
@@ -253,7 +333,11 @@ struct FinishedMeetingView: View {
 
             switch tab {
             case .notes:
-                notesTab
+                if isEditing {
+                    writeUpEditor
+                } else {
+                    notesTab
+                }
             case .raw:
                 ScrollView {
                     Text(meeting.notes.isEmpty ? "No notes were taken." : meeting.notes)
@@ -286,8 +370,36 @@ struct FinishedMeetingView: View {
             }
         }
         .task(id: meeting.id) {
+            // An edit still open belongs to the meeting that was on screen a
+            // moment ago, not this one. Save it there before moving on.
+            commitDraft()
             titleDraft = meeting.title
+            // Pick up anything changed in the Markdown file since this meeting
+            // was last looked at — editing the file in another app and coming
+            // back here is a workflow worth keeping.
+            recorder.adoptMarkdownEdit(to: meeting)
             loadTranscript()
+        }
+        .onDisappear { commitDraft() }
+        .confirmationDialog(
+            "Replace your edited write-up?",
+            isPresented: Binding(
+                get: { pendingRegeneration != nil },
+                set: { if !$0 { pendingRegeneration = nil } }
+            ),
+            presenting: pendingRegeneration
+        ) { what in
+            Button("Replace", role: .destructive) {
+                perform(what)
+                pendingRegeneration = nil
+            }
+            Button("Cancel", role: .cancel) { pendingRegeneration = nil }
+        } message: { _ in
+            Text("""
+                You edited this write-up yourself. Writing it up again replaces \
+                it with a new one from the transcript, and your version is not \
+                recoverable.
+                """)
         }
         .onChange(of: recorder.job(for: meeting.id)) { _, _ in
             // A retry rewrites the stored transcript in place, so re-read it
@@ -322,7 +434,7 @@ struct FinishedMeetingView: View {
                             actionTitle: "Write Up Again",
                             isDisabled: job != nil
                         ) {
-                            Task { await recorder.retryWriteUp(meeting) }
+                            regenerate(.again)
                         }
                     }
 
@@ -338,6 +450,81 @@ struct FinishedMeetingView: View {
         }
     }
 
+    /// The write-up as Markdown source.
+    ///
+    /// Editing the source rather than the rendered page is the honest choice
+    /// here, not a shortcut: Markdown is what the database stores, what the
+    /// template pipeline produces and what the mirrored file contains, so
+    /// source is the one representation that survives a round trip unchanged.
+    /// A rich-text editor would have to serialise back to Markdown on every
+    /// keystroke, and would quietly lose whatever it could not express.
+    private var writeUpEditor: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            TextEditor(text: Binding(
+                get: { draft?.text ?? "" },
+                set: { draft?.text = $0 }
+            ))
+            .font(.system(.body, design: .monospaced))
+            .scrollContentBackground(.hidden)
+            .padding(14)
+
+            Divider()
+
+            HStack(spacing: 8) {
+                Image(systemName: "square.and.pencil")
+                Text("Markdown — saved to \(MarkdownExporter.filename(for: meeting))")
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer()
+                Button("Revert") { draft = nil }
+                    .disabled(draft?.isChanged != true)
+                Button("Done") { commitDraft() }
+                    .keyboardShortcut("s", modifiers: .command)
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+        }
+    }
+
+    // MARK: - Editing the write-up
+
+    private var isEditing: Bool { draft?.meetingID == meeting.id }
+
+    private func beginEditing() {
+        let current = meeting.enhancedNotes ?? ""
+        draft = WriteUpDraft(meetingID: meeting.id, text: current, original: current)
+    }
+
+    /// Write the draft back to whichever meeting it was started on.
+    private func commitDraft() {
+        defer { draft = nil }
+        guard let draft, draft.isChanged,
+              let target = recorder.meetings.first(where: { $0.id == draft.meetingID })
+        else { return }
+        recorder.updateWriteUp(target, to: draft.text)
+    }
+
+    /// Regenerate, first asking if that would throw away the user's own text.
+    private func regenerate(_ what: Regeneration) {
+        guard meeting.writeUpEditedAt == nil else {
+            pendingRegeneration = what
+            return
+        }
+        perform(what)
+    }
+
+    private func perform(_ what: Regeneration) {
+        draft = nil
+        Task {
+            switch what {
+            case .again: await recorder.retryWriteUp(meeting)
+            case .template(let template): await recorder.rewrite(meeting, using: template)
+            }
+        }
+    }
+
     /// No write-up and no failure: either the meeting was empty, or the user
     /// asked for the notes before the model was configured. Offer the action
     /// rather than only describing the absence.
@@ -348,7 +535,7 @@ struct FinishedMeetingView: View {
             Text("Your notes and the transcript are still in the other tabs.")
         } actions: {
             Button("Write Up This Meeting") {
-                Task { await recorder.retryWriteUp(meeting) }
+                regenerate(.again)
             }
             .disabled(job != nil)
         }
@@ -397,13 +584,13 @@ struct FinishedMeetingView: View {
     private var templateMenu: some View {
         Menu {
             Button("Write Up Again", systemImage: "arrow.clockwise") {
-                Task { await recorder.retryWriteUp(meeting) }
+                regenerate(.again)
             }
 
             Section("Templates") {
                 ForEach(templates) { candidate in
                     Button {
-                        Task { await recorder.rewrite(meeting, using: candidate) }
+                        regenerate(.template(candidate))
                     } label: {
                         // A checkmark rather than a disabled row: re-picking the
                         // template you are already on is a legitimate way to ask
@@ -448,7 +635,7 @@ struct FinishedMeetingView: View {
     private var retryMenu: some View {
         Menu {
             Button("Write Up Again", systemImage: "sparkles") {
-                Task { await recorder.retryWriteUp(meeting) }
+                regenerate(.again)
             }
 
             Section("Transcribe Again") {

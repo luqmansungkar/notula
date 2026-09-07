@@ -27,6 +27,14 @@ struct Meeting: Identifiable, Codable, Sendable, Hashable {
     /// The enhanced write-up, once generated.
     var enhancedNotes: String?
 
+    /// When the write-up was last changed by hand rather than by a model —
+    /// either in the app, or in the Markdown file and adopted from it.
+    ///
+    /// Only exists so regenerating can ask first. A write-up the model wrote is
+    /// disposable, since the transcript that produced it is still there; one
+    /// the user wrote is not reproducible from anything.
+    var writeUpEditedAt: Date?
+
     /// Why the last attempt to transcribe or write up this meeting failed, if
     /// it did.
     ///

@@ -99,3 +99,94 @@ struct MarkdownExporterTests {
         try? FileManager.default.removeItem(at: secondURL)
     }
 }
+
+/// Reading the write-up back out of an exported file is what makes an edit made
+/// in the Markdown file reach the app. It is also the dangerous direction: the
+/// app decides a file was hand-edited purely by finding that its write-up
+/// differs from the database, so a parser that loses a trailing line or eats a
+/// heading does not fail visibly — it silently rewrites the stored write-up
+/// with its own mistake, on every launch.
+struct MarkdownWriteUpParsingTests {
+    static func meeting(
+        writeUp: String?,
+        notes: String = "",
+        title: String = "Roblox campaign"
+    ) -> Meeting {
+        var m = Meeting(
+            title: title,
+            startedAt: Date(timeIntervalSince1970: 1_786_800_000),
+            audioDirectoryName: "x"
+        )
+        m.endedAt = m.startedAt.addingTimeInterval(1_800)
+        m.notes = notes
+        m.enhancedNotes = writeUp
+        return m
+    }
+
+    static func chunk(_ text: String) -> TranscriptChunk {
+        TranscriptChunk(
+            segmentID: UUID(), source: .them, text: text,
+            startTime: 0, endTime: 1, isFinal: true
+        )
+    }
+
+    static func roundTrip(_ meeting: Meeting, transcript: [TranscriptChunk] = []) -> String? {
+        MarkdownExporter.writeUp(
+            fromExported: MarkdownExporter.body(meeting, transcript: transcript, chat: [])
+        )
+    }
+
+    @Test("A write-up survives export and comes back byte for byte")
+    func exactRoundTrip() {
+        let text = """
+            ## Deployment staging
+            - Baskara: deploy Rabu; staging dulu sebelum production
+              - DNS baru aktif 27 September
+            - Suci: cek laporan revenue
+
+            ## Keputusan
+            - Rilis 2.1 ditunda seminggu
+            """
+        #expect(Self.roundTrip(Self.meeting(writeUp: text)) == text)
+    }
+
+    @Test("The following sections are not swallowed into the write-up")
+    func stopsAtTheNextSection() {
+        let meeting = Self.meeting(writeUp: "## Topik\n- satu", notes: "coba ikut core")
+        let parsed = Self.roundTrip(meeting, transcript: [Self.chunk("halo semuanya")])
+        #expect(parsed == "## Topik\n- satu")
+        #expect(parsed?.contains("coba ikut core") == false)
+        #expect(parsed?.contains("halo semuanya") == false)
+    }
+
+    @Test("A meeting with no write-up reads back as empty, not as a failure")
+    func emptyWriteUp() {
+        // Empty and unreadable have to stay distinguishable: empty means the
+        // file is ours and holds no write-up, and adopting that is correct.
+        #expect(Self.roundTrip(Self.meeting(writeUp: nil), transcript: []) == "")
+        #expect(Self.roundTrip(Self.meeting(writeUp: nil, notes: "catatan")) == "")
+    }
+
+    @Test("A title containing a hash does not become the heading")
+    func hashInFrontMatter() {
+        let meeting = Self.meeting(writeUp: "- satu", title: "# 1 priority")
+        #expect(Self.roundTrip(meeting) == "- satu")
+    }
+
+    @Test("Text that is not one of our files is refused rather than guessed at")
+    func rejectsForeignText() {
+        #expect(MarkdownExporter.writeUp(fromExported: "just some notes\nwith no heading") == nil)
+        // Front matter that never closes is a truncated file, not a write-up.
+        #expect(MarkdownExporter.writeUp(fromExported: "---\ntitle: x\n# Heading\nbody") == nil)
+    }
+
+    @Test("An edit made in the file is what comes back, not the original")
+    func adoptsAnEdit() {
+        let exported = MarkdownExporter.body(
+            Self.meeting(writeUp: "## Topik\n- satu"), transcript: [], chat: [])
+        let edited = exported.replacingOccurrences(
+            of: "- satu", with: "- satu\n- dua yang saya tambahkan sendiri")
+        #expect(MarkdownExporter.writeUp(fromExported: edited)
+            == "## Topik\n- satu\n- dua yang saya tambahkan sendiri")
+    }
+}
