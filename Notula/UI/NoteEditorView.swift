@@ -62,8 +62,7 @@ struct NoteEditorView: View {
         }
     }
 
-    @ToolbarContentBuilder
-    private var toolbarContent: some ToolbarContent {
+    private var statusItem: some ToolbarContent {
         ToolbarItem(placement: .status) {
             HStack(spacing: 10) {
                 if session.isRunning {
@@ -78,6 +77,20 @@ struct NoteEditorView: View {
                         .help("Estimated transcription cost so far")
                 }
             }
+        }
+    }
+
+    @ToolbarContentBuilder
+    private var toolbarContent: some ToolbarContent {
+        // macOS 26 puts a glass capsule behind every toolbar item, sized with
+        // no horizontal inset at all for a plain view: the record dot sat on
+        // the capsule's left border and the last letter of "Recording" hung
+        // over its right. None of that is wanted here anyway — this is a
+        // status indicator, and the capsule made it read as a broken button.
+        if #available(macOS 26.0, *) {
+            statusItem.sharedBackgroundVisibility(.hidden)
+        } else {
+            statusItem
         }
 
         ToolbarItem(placement: .primaryAction) {

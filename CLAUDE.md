@@ -92,6 +92,13 @@ Each of these fails *silently* or looks like something else entirely.
   is over when capture stops; everything after it is a `jobs[meeting.id]` entry
   on an ordinary finished meeting.
 
+- **macOS 26 draws a glass capsule behind every toolbar item**, and for a
+  plain view it is sized with no horizontal inset at all — content sits
+  directly on the border and overhangs it. A status indicator wants
+  `.sharedBackgroundVisibility(.hidden)` (macOS 26+, so behind an
+  `if #available`), not a smaller glyph: shrinking the content just moves
+  which part of it touches the edge.
+
 - **`scenePhase` does not track app activation on macOS.** It follows window
   visibility, and stays `.active` across switching to another app and back, so
   a `.onChange(of: scenePhase)` meant to notice edits made elsewhere never
