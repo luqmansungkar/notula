@@ -82,6 +82,16 @@ Each of these fails *silently* or looks like something else entirely.
   transcript rows whose meeting was gone, so adding two nullable columns
   became a `fatalError` on launch. Use `.immediate` for migrations that cannot
   introduce a violation.
+- **Post-processing must not hold the recording session.** `stop()` used to clear
+  `session` only after the final pass, the title and the write-up had all
+  returned. Until then the finished meeting stayed pinned under "Now" behind a
+  red dot and a frozen timer, the detail pane still showed the live note editor,
+  and — because `isRecording` is `session?.isRunning` — the button already read
+  "Start Recording" while `start()`'s `guard session == nil` silently swallowed
+  every press. Minutes of looking hung, and unrecoverable-looking. The recording
+  is over when capture stops; everything after it is a `jobs[meeting.id]` entry
+  on an ordinary finished meeting.
+
 - **`Logger` output never reaches `log show`** — it stays in an in-memory ring
   buffer. Use `DiagnosticLog.write`, which appends to
   `~/Library/Application Support/Notula/notula.log`.

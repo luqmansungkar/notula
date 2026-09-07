@@ -196,7 +196,17 @@ final class RecordingCoordinator {
         startTicker()
     }
 
-    /// Stop recording, persist everything, then generate the write-up.
+    /// Stop recording and persist everything, then write the meeting up.
+    ///
+    /// The recording ends the moment capture stops. Everything after that — the
+    /// final pass, the title, the write-up — is post-processing on an ordinary
+    /// finished meeting, and is deliberately *not* allowed to hold the session
+    /// open while it runs. It used to: the session was released only after the
+    /// write-up returned, so a stopped recording sat in the "Now" section
+    /// behind a red dot and a frozen timer for as long as the model took, with
+    /// the live note editor still in the detail pane and no way to start
+    /// another meeting. On a long recording with a cloud final pass that is
+    /// minutes of looking hung, and it is indistinguishable from being hung.
     func stop() async {
         guard let session else { return }
         ticker?.cancel()
@@ -221,11 +231,20 @@ final class RecordingCoordinator {
         try? store.append(session.transcript.map { TranscriptRecord(meetingID: meeting.id, chunk: $0) })
         try? store.saveChat(session.chat.messages, meetingID: meeting.id)
 
-        // Then re-transcribe the complete recording with the configured
-        // final-pass engine, which may differ from the live one.
         let settings = AppSettings.shared
-        if settings.finalPassEnabled, settings.finalPassEngine.supportsFinalPass {
-            jobs[meeting.id] = .transcribing
+        let runsFinalPass = settings.finalPassEnabled && settings.finalPassEngine.supportsFinalPass
+
+        // Hand the meeting over to the finished list before any of the slow work
+        // starts. Claiming the job first means the row arrives already showing
+        // its progress spinner, rather than appearing idle for a frame.
+        jobs[meeting.id] = runsFinalPass ? .transcribing : .writingUp
+        self.session = nil
+        elapsed = 0
+        reload()
+
+        // Re-transcribe the complete recording with the configured final-pass
+        // engine, which may differ from the live one.
+        if runsFinalPass {
             DiagnosticLog.write("stop: final pass with \(settings.finalPassEngine.rawValue)")
             do {
                 let finalEngine = try EngineFactory.make(
@@ -244,20 +263,24 @@ final class RecordingCoordinator {
                 meeting.transcriptionError = error.localizedDescription
                 DiagnosticLog.write("stop: final pass failed — \(error)", category: "error")
             }
-            jobs[meeting.id] = nil
+            // Straight from one job to the next. Clearing it here instead would
+            // drop the spinner for the whole of `retitle`, which reads as the
+            // meeting having quietly finished with no write-up.
+            jobs[meeting.id] = .writingUp
             try? store.save(meeting)
+            reload()
         }
 
         // Name the meeting before writing it up, so the list is navigable even
         // if enhancement fails.
         await retitle(&meeting, session: session)
+        reload()
 
         DiagnosticLog.write("stop: persisted, starting enhancement")
         _ = await enhance(meeting, notes: session.notes, transcript: session.transcript)
         DiagnosticLog.write("stop: enhancement finished")
 
-        self.session = nil
-        elapsed = 0
+        jobs[meeting.id] = nil
         reload()
     }
 
